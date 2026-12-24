@@ -82,28 +82,37 @@ jobs:
 
       - name: Build Windows release binaries
         run: |
-          CINNABAR_BUILD_COMMIT="$(git rev-parse HEAD)" cargo build --release --no-default-features -p cinnabar --bin cinnabar -p shaderpack-worker --bin shaderpack-worker -p asset-compiler --bin assetc
+          CINNABAR_BUILD_COMMIT="$(git rev-parse HEAD)" cargo build --release --no-default-features -p cinnabar --bin cinnabar -p update-installer --bin cinnabar-updater -p cinnabar-cxb --bin cinnabar-cxb -p shaderpack-worker --bin shaderpack-worker -p asset-compiler --bin assetc
           go -C core build -trimpath -ldflags "-s -w" -o "../target/release/bedrock-core.exe" ./cmd/bedrock-core
-          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/fetch-dxc.ps1 -Out target/release
 
       - name: Package portable Windows release zip
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $root = (Get-Location).Path
+          $release = Join-Path $root "target/release"
           $stage = Join-Path $env:RUNNER_TEMP "cinnabar-windows-x64"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          $files = @(
-            "target/release/cinnabar.exe",
-            "target/release/bedrock-core.exe",
-            "target/release/shaderpack-worker.exe",
-            "target/release/assetc.exe",
-            "target/release/dxcompiler.dll",
-            "target/release/dxil.dll",
-            "THIRD_PARTY_NOTICES.md",
-            "LICENSE"
-          )
-          foreach ($f in $files) {
-            if (Test-Path $f) { Copy-Item $f -Destination $stage }
+          Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+          $resources = Join-Path $stage "resources"
+          $kit = Join-Path $resources "prep-kit"
+          New-Item -ItemType Directory -Force (Join-Path $resources "assets"), (Join-Path $resources "licenses"), (Join-Path $resources "fonts") | Out-Null
+
+          $runtimeNames = @(Get-Content -LiteralPath (Join-Path $root "packaging/common/runtime-binaries.txt") | ForEach-Object {
+              ($_ -split '\s+')[0] + ".exe"
+          })
+          foreach ($name in $runtimeNames) {
+              Copy-Item (Join-Path $release $name) $stage
           }
+          & (Join-Path $root "packaging/windows/fetch-dxc.ps1") -Root $root -Out $stage
+          & (Join-Path $root "packaging/windows/stage-prep-kit.ps1") -Root $root -Kit $kit -Assetc (Join-Path $release "assetc.exe")
+          Copy-Item (Join-Path $root "crates/assets/data/block-physics-v2259.bin") (Join-Path $resources "assets")
+          Copy-Item (Join-Path $root "THIRD_PARTY_NOTICES.md") (Join-Path $resources "assets")
+          Copy-Item (Join-Path $root "LICENSE") (Join-Path $resources "licenses/Cinnabar-LICENSE.md")
+          Copy-Item (Join-Path $root "assets/licenses/*") (Join-Path $resources "licenses")
+          $fontSource = Get-Content -Raw (Join-Path $root "assets/cinnangles-sans-source.json") | ConvertFrom-Json
+          $font = Join-Path $root "assets/fonts/$($fontSource.font_file)"
+          Copy-Item $font (Join-Path $resources "fonts")
+
           $zip = Join-Path $env:RUNNER_TEMP "cinnabar-windows-x64-portable.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
 

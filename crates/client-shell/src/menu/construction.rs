@@ -1,7 +1,7 @@
 //! Launcher state construction and persisted settings startup.
 
 use super::input::command_macros::macro_editors;
-use super::input::fields::field_editor;
+use super::input::fields::{field_editor, proxy_editors};
 #[cfg(feature = "developer-control")]
 use launcher::menu::MenuDialog;
 #[cfg(test)]
@@ -65,6 +65,9 @@ impl MenuRuntime {
                 launcher_host::video_settings::SavedVideoSettings::default()
             });
         let settings_options = SettingsOptions::load_user_profile(&layout);
+        launcher_host::proxy::set_saved(settings_options.proxy());
+        let (proxy_host, proxy_port, proxy_username, proxy_password) =
+            proxy_editors(&settings_options);
         let language_asset_path = layout.world_assets();
         let language_pending = settings_options.language().is_some();
         let language_choices = SettingsOptions::language_choices(&layout.resource_root);
@@ -136,6 +139,10 @@ impl MenuRuntime {
                 settings_query: field_editor(MenuField::SettingsQuery),
                 storage_query: field_editor(MenuField::StorageQuery),
                 macro_commands: macro_editors(&settings_options),
+                proxy_host,
+                proxy_port,
+                proxy_username,
+                proxy_password,
                 editing: initial.editing,
             },
             message,

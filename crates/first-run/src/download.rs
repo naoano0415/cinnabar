@@ -135,10 +135,12 @@ async fn download_to(
     cancel: &AtomicBool,
     progress: &mut impl FnMut(u64, Option<u64>),
 ) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .read_timeout(Duration::from_secs(60))
-        .build()?;
+    let client = launcher_host::proxy::apply_to_reqwest(
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(60)),
+    )
+    .build()?;
     let resume_from = fs::metadata(partial).map_or(0, |meta| meta.len());
     let mut request = client.get(url);
     if resume_from > 0 {

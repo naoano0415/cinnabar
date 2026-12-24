@@ -152,7 +152,9 @@ fn client_with<R: reqwest::dns::Resolve + 'static>(
     if let Some(agent) = surface.user_agent {
         builder = builder.user_agent(agent);
     }
-    if surface.public_hosts {
+    if crate::proxy::effective_url().is_some() {
+        builder = crate::proxy::apply_to_reqwest(builder);
+    } else if surface.public_hosts {
         // A proxy would resolve the host itself, past the public-address check.
         builder = builder.dns_resolver(resolver).no_proxy();
     }

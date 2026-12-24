@@ -470,11 +470,13 @@ pub(super) fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(REQUEST_TIMEOUT)
-        .build()?;
+    let client = crate::proxy::apply_to_reqwest(
+        reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(REQUEST_TIMEOUT),
+    )
+    .build()?;
     let transport = Transport {
         client,
         origin: bridge::contract::CINNABAR_API_BASE_URL.parse()?,

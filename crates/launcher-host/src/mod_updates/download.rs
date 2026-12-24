@@ -110,11 +110,13 @@ fn digest(asset: &Asset) -> Option<[u8; 32]> {
 
 /// Builds the asset client separately from the API client, which rejects all redirects.
 pub(super) fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent(launcher::PRODUCT_USER_AGENT)
-        .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?)
+    Ok(crate::proxy::apply_to_reqwest(
+        reqwest::Client::builder()
+            .user_agent(launcher::PRODUCT_USER_AGENT)
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none()),
+    )
+    .build()?)
 }
 
 /// Library revisions cancel obsolete transfers; preference revisions also fence installation.

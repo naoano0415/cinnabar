@@ -495,6 +495,7 @@ fn general(content: &mut Content<'_, '_>) -> Result<(), PaintError> {
         "menu.general.tab.network.description",
     )?;
     options(content, SettingPanel::GeneralNetwork)?;
+    super::proxy::draw(content)?;
     if content.view.replays.available {
         content.heading(
             "Replays",

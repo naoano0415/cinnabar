@@ -136,6 +136,8 @@ fn start_session(replay: bool) -> Result<InstallLayout> {
     let layout = InstallLayout::discover().context("resolve install layout")?;
     SESSION_FILES.call_once(|| {
         seed_settings(&layout);
+        let saved = SettingsOptions::load_user_profile(&layout);
+        launcher_host::proxy::set_saved(saved.proxy());
         crate::app::logging::apply_saved_verbose_setting(&layout);
         crash::prune_reports(&layout);
         // The monitor starts first, so it can report even a failure of the rest of startup. Android

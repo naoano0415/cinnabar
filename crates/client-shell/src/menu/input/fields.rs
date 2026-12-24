@@ -25,7 +25,34 @@ pub(in crate::menu) struct MenuTextFields {
     /// Command macro command boxes; edits write through to persisted settings.
     pub(in crate::menu) macro_commands:
         [ChatEditor; launcher::menu::settings_options::COMMAND_MACRO_COUNT],
+    /// SOCKS5 proxy text boxes in Settings → General → Network.
+    pub(in crate::menu) proxy_host: ChatEditor,
+    pub(in crate::menu) proxy_port: ChatEditor,
+    pub(in crate::menu) proxy_username: ChatEditor,
+    pub(in crate::menu) proxy_password: ChatEditor,
     pub(in crate::menu) editing: Option<usize>,
+}
+
+/// Seeds the four SOCKS5 proxy editors from persisted settings.
+pub(in crate::menu) fn proxy_editors(
+    settings: &launcher::menu::settings_options::SettingsOptions,
+) -> (ChatEditor, ChatEditor, ChatEditor, ChatEditor) {
+    let proxy = settings.proxy();
+    let mut host = field_editor(MenuField::ProxyHost);
+    if !proxy.host.is_empty() {
+        host.set_text(&proxy.host);
+    }
+    let mut port = field_editor(MenuField::ProxyPort);
+    port.set_text(&proxy.port.to_string());
+    let mut username = field_editor(MenuField::ProxyUsername);
+    if !proxy.username.is_empty() {
+        username.set_text(&proxy.username);
+    }
+    let mut password = field_editor(MenuField::ProxyPassword);
+    if !proxy.password.is_empty() {
+        password.set_text(&proxy.password);
+    }
+    (host, port, username, password)
 }
 
 /// Creates an empty text editor with the byte limit for its menu field.
@@ -48,5 +75,9 @@ fn max_bytes(field: MenuField) -> usize {
         MenuField::WorldOption(_) => i32::MAX.to_string().len(),
         MenuField::SkinName => launcher::dressing_room::MAX_SKIN_NAME_BYTES,
         MenuField::MacroCommand(_) => ui::MAX_CHAT_INPUT_BYTES,
+        MenuField::ProxyHost | MenuField::ProxyUsername | MenuField::ProxyPassword => {
+            launcher::proxy::MAX_FIELD_BYTES
+        }
+        MenuField::ProxyPort => MAX_SERVER_PORT_BYTES,
     }
 }

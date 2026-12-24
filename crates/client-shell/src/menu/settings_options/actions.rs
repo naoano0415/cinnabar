@@ -204,6 +204,19 @@ impl MenuRuntime {
             MenuAction::SettingsMacroCommand(slot) => {
                 self.focus_field(MenuField::MacroCommand(slot));
             }
+            MenuAction::SettingsProxyToggle => {
+                let mut updated = self.preferences.settings_options.proxy().clone();
+                updated.enabled = !updated.enabled;
+                if Arc::make_mut(&mut self.preferences.settings_options).set_proxy(updated) {
+                    launcher_host::proxy::set_saved(self.preferences.settings_options.proxy());
+                    self.preferences.settings_dirty = true;
+                    self.preferences.settings_apply = true;
+                }
+            }
+            MenuAction::SettingsProxyHost => self.focus_field(MenuField::ProxyHost),
+            MenuAction::SettingsProxyPort => self.focus_field(MenuField::ProxyPort),
+            MenuAction::SettingsProxyUsername => self.focus_field(MenuField::ProxyUsername),
+            MenuAction::SettingsProxyPassword => self.focus_field(MenuField::ProxyPassword),
             MenuAction::SettingsResetKey(index) => {
                 if let Some(slot) = macro_row(usize::from(index)) {
                     if Arc::make_mut(&mut self.preferences.settings_options).reset_macro(slot) {

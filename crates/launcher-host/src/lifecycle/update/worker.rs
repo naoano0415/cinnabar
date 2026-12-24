@@ -781,11 +781,13 @@ pub(super) async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>
 
 /// Shares the HTTPS-only policy and idle deadlines between checks and range requests.
 pub(super) fn http_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .https_only(true)
-        .connect_timeout(FETCH_TIMEOUT)
-        .read_timeout(FETCH_TIMEOUT)
-        .build()?)
+    Ok(crate::proxy::apply_to_reqwest(
+        reqwest::Client::builder()
+            .https_only(true)
+            .connect_timeout(FETCH_TIMEOUT)
+            .read_timeout(FETCH_TIMEOUT),
+    )
+    .build()?)
 }
 
 /// Reads the edge clock for the check stamp.

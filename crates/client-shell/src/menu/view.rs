@@ -50,6 +50,15 @@ impl MenuRuntime {
             macro_commands: (self.nav.screen == launcher::menu::MenuScreen::Settings).then(|| {
                 core::array::from_fn(|slot| self.text.macro_commands[slot].as_str().to_owned())
             }),
+            proxy_draft: (self.nav.screen == launcher::menu::MenuScreen::Settings).then(|| {
+                launcher::proxy::ProxyDraft {
+                    host: self.text.proxy_host.as_str().to_owned(),
+                    port: self.text.proxy_port.as_str().to_owned(),
+                    username: self.text.proxy_username.as_str().to_owned(),
+                    password: self.text.proxy_password.as_str().to_owned(),
+                    override_label: launcher_host::proxy::override_label(),
+                }
+            }),
             message: self.message.clone(),
             death_reason: String::new(),
             death_loading: self.death.death_loading,

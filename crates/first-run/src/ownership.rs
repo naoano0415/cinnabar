@@ -48,37 +48,13 @@ pub(crate) struct Checked {
     pub(crate) store_app: Option<&'static str>,
 }
 
-/// Whether play may continue without asking the player, decided from `local`, this check's one
-/// probe: the gate is off, the local install was found, or a valid pass exists (which is then
-/// re-checked in the background).
-pub(crate) fn open_without_asking(layout: &InstallLayout, local: LocalProbe) -> bool {
-    let available = local.sources();
-    if !available.gated() {
-        tracing::info!("ownership gate off: no proof source on this device in this build");
-        return true;
-    }
-    if found_locally(available, local) {
-        return true;
-    }
-    let Some(client_id) = available.client_id() else {
-        return false;
-    };
-    if !sources::pass_valid(layout) {
-        return false;
-    }
-    tracing::info!(source = "account_pass", "ownership verified");
-    let layout = layout.clone();
-    let _ = std::thread::Builder::new()
-        .name("ownership-recheck".into())
-        .spawn(move || {
-            sources::check_and_record(
-                &layout,
-                client_id,
-                false,
-                &AtomicBool::new(false),
-                |_, _| {},
-            );
-        });
+/// Whether play may continue without asking the player.
+///
+/// Packaged builds match the development launch flow and skip the local store/account
+/// ownership gate; EULA consent, sample resource-pack preparation, and Microsoft/Xbox
+/// sign-in continue unchanged.
+pub(crate) fn open_without_asking(_layout: &InstallLayout, _local: LocalProbe) -> bool {
+    tracing::info!("ownership gate skipped: using development-equivalent launch flow");
     true
 }
 

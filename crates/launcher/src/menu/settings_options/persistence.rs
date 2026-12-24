@@ -152,6 +152,7 @@ impl SettingsOptions {
         validated.keys = saved.keys;
         validated.server_list = saved.server_list;
         validated.set_touch_layout(saved.touch_layout);
+        validated.set_proxy(saved.proxy);
         if let Some(slots) = saved.emote_slots {
             validated.set_emote_slots(slots);
         }

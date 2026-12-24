@@ -125,8 +125,8 @@ impl Provisioner {
     /// A client that sends only to accepted hosts, redirects included.
     pub(super) fn client(&self) -> Result<reqwest::Client, WorldError> {
         let allowed = self.allow_host.clone();
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+        crate::proxy::apply_to_reqwest(reqwest::Client::builder().redirect(
+            reqwest::redirect::Policy::custom(move |attempt| {
                 if attempt.previous().len() >= MAX_REDIRECTS {
                     attempt.error("too many redirects")
                 } else if allowed(attempt.url()) {
@@ -135,8 +135,9 @@ impl Provisioner {
                     let host = attempt.url().host_str().unwrap_or_default().to_owned();
                     attempt.error(format!("refusing redirect to {host}"))
                 }
-            }))
-            .build()
+            }),
+        ))
+        .build()
             .map_err(|error| failed(format!("download client: {error}")))
     }
 

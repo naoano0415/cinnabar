@@ -113,6 +113,7 @@ pub struct SettingsOptions {
     emote_slots: Option<[Option<String>; EMOTE_SLOT_COUNT]>,
     server_list: super::server_list::ServerListPreferences,
     touch_layout: touch_layout::TouchLayout,
+    proxy: crate::proxy::ProxySettings,
     #[serde(skip)]
     detected_hardware: video_presets::DetectedHardware,
 }
@@ -134,6 +135,7 @@ impl Default for SettingsOptions {
             emote_slots: None,
             server_list: super::server_list::ServerListPreferences::default(),
             touch_layout: Default::default(),
+            proxy: Default::default(),
             detected_hardware: Default::default(),
         }
     }
@@ -173,6 +175,19 @@ impl SettingsOptions {
 
     pub fn server_list(&self) -> &super::server_list::ServerListPreferences {
         &self.server_list
+    }
+
+    pub fn proxy(&self) -> &crate::proxy::ProxySettings {
+        &self.proxy
+    }
+
+    pub fn set_proxy(&mut self, proxy: crate::proxy::ProxySettings) -> bool {
+        let sanitized = proxy.sanitized();
+        if self.proxy == sanitized {
+            return false;
+        }
+        self.proxy = sanitized;
+        true
     }
 
     pub fn apply_server_list(&mut self, action: super::server_list::ServerListAction) -> bool {

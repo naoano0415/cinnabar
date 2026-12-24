@@ -40,11 +40,13 @@ pub fn refresh(root: &Path) -> Result<(), String> {
 /// Fetches only the configured API origin; redirects and catalog-selected foreign hosts are refused.
 async fn refresh_at(root: &Path, origin: &str) -> Result<(), String> {
     std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
-    let client = Client::builder()
-        .user_agent(launcher::PRODUCT_USER_AGENT)
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let client = crate::proxy::apply_to_reqwest(
+        Client::builder()
+            .user_agent(launcher::PRODUCT_USER_AGENT)
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none()),
+    )
+    .build()
         .map_err(|error| error.to_string())?;
     let origin = url::Url::parse(origin).map_err(|error| error.to_string())?;
     let mut request = client.get(

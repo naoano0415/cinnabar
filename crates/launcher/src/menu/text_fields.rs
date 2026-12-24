@@ -7,6 +7,10 @@ impl MenuAction {
     pub fn text_field(self) -> Option<MenuField> {
         match self {
             Self::SettingsMacroCommand(slot) => Some(MenuField::MacroCommand(slot)),
+            Self::SettingsProxyHost => Some(MenuField::ProxyHost),
+            Self::SettingsProxyPort => Some(MenuField::ProxyPort),
+            Self::SettingsProxyUsername => Some(MenuField::ProxyUsername),
+            Self::SettingsProxyPassword => Some(MenuField::ProxyPassword),
             Self::RealmMembership(realm_membership::Action::EditCode) => Some(MenuField::RealmCode),
             Self::AddName => Some(MenuField::Name),
             Self::AddAddress => Some(MenuField::Address),

@@ -1,0 +1,83 @@
+name: Windows Verify and Release Build
+
+on:
+  push:
+    branches:
+      - feat/socks5-and-skip-ownership
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_BUILD_DIR: "{workspace-root}/target"
+
+jobs:
+  verify-and-build-windows:
+    name: Verify & Build Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "stable"
+          cache: true
+
+      - name: Go vet and unit tests (SOCKS5 + catalog + core)
+        run: |
+          go -C core vet ./...
+          go -C core test -v ./internal/socks5/...
+          go -C core test ./catalog -run TestPing
+          go -C core test ./cmd/bedrock-core -run "TestParseFlags|TestRun"
+
+      - name: Rust check and unit tests
+        run: |
+          cargo check --tests -p launcher -p first-run -p launcher-host -p oreui -p client-shell -p client-ui -p cinnabar
+          cargo test -p launcher proxy
+          cargo test -p first-run ownership
+
+      - name: Build Windows release binaries
+        run: |
+          CINNABAR_BUILD_COMMIT="$(git rev-parse HEAD)" cargo build --release --no-default-features -p cinnabar --bin cinnabar -p shaderpack-worker --bin cinnabar-shaderpack-worker -p asset-compiler --bin assetc
+          go -C core build -trimpath -ldflags "-s -w" -o "../target/release/bedrock-core.exe" ./cmd/bedrock-core
+          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/fetch-dxc.ps1 -Out target/release
+
+      - name: Package portable Windows release zip
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "cinnabar-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $files = @(
+            "target/release/cinnabar.exe",
+            "target/release/bedrock-core.exe",
+            "target/release/cinnabar-shaderpack-worker.exe",
+            "target/release/assetc.exe",
+            "target/release/dxcompiler.dll",
+            "target/release/dxil.dll",
+            "THIRD_PARTY_NOTICES.md",
+            "LICENSE"
+          )
+          foreach ($f in $files) {
+            if (Test-Path $f) { Copy-Item $f -Destination $stage }
+          }
+          $zip = Join-Path $env:RUNNER_TEMP "cinnabar-windows-x64-portable.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+
+      - name: Upload Windows release binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: cinnabar-windows-x64-portable
+          path: ${{ runner.temp }}/cinnabar-windows-x64-portable.zip
+          if-no-files-found: error

@@ -117,6 +117,10 @@ pub enum MenuField {
     RealmCode,
     /// One command macro slot's command box.
     MacroCommand(usize),
+    ProxyHost,
+    ProxyPort,
+    ProxyUsername,
+    ProxyPassword,
 }
 
 /// A renderer or shader-pack choice; packs carry their list revision so stale picks miss.
@@ -206,6 +210,11 @@ pub enum MenuAction {
     SettingsResetBindings(bool),
     /// Presses a command macro's command text box.
     SettingsMacroCommand(usize),
+    SettingsProxyToggle,
+    SettingsProxyHost,
+    SettingsProxyPort,
+    SettingsProxyUsername,
+    SettingsProxyPassword,
     SettingsResetGroup(settings_options::SettingsGroup),
     SettingsConfirmResetBindings(bool),
     SettingsConfirmResetGroup(settings_options::SettingsGroup),

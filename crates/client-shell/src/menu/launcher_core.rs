@@ -66,6 +66,8 @@ pub struct LauncherCoreSlot {
     restart_at: Option<Instant>,
     /// When the current core may next be checked for an exit; `None` checks at once.
     next_exit_poll: Option<Instant>,
+    /// Effective SOCKS5 proxy URL the running core was spawned with.
+    active_proxy: Option<String>,
 }
 
 impl LauncherCoreSlot {
@@ -177,6 +179,8 @@ impl LauncherCoreSlot {
                 .core
                 .as_ref()
                 .is_some_and(|core| core.auth_cache != auth_cache);
+            let desired_proxy = launcher_host::proxy::effective_url();
+            let proxy_changed = self.core.is_some() && self.active_proxy != desired_proxy;
             if path_changed && self.core.is_some() && menu.account.accounts.pending_ready {
                 let mut old = self.core.take().expect("account core");
                 commands.remove_resource::<LauncherAccount>();
@@ -197,7 +201,7 @@ impl LauncherCoreSlot {
                 return;
             }
             let restart_due = self.restart_at.is_none_or(|at| now >= at);
-            if (current != Some(wanted) || path_changed)
+            if (current != Some(wanted) || path_changed || proxy_changed)
                 && self.failed != Some(wanted)
                 && restart_due
             {
@@ -211,6 +215,7 @@ impl LauncherCoreSlot {
                 ) {
                     Ok(core) => {
                         self.core = Some(core);
+                        self.active_proxy = desired_proxy;
                         self.next_exit_poll = None;
                         self.started = Some(now);
                         self.seen_running = Some(now);

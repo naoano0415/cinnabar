@@ -67,11 +67,13 @@ pub(super) fn network(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let client = reqwest::Client::builder()
-        .user_agent(launcher::PRODUCT_USER_AGENT)
-        .timeout(REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let client = crate::proxy::apply_to_reqwest(
+        reqwest::Client::builder()
+            .user_agent(launcher::PRODUCT_USER_AGENT)
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none()),
+    )
+    .build()?;
     let download_client = download::client()?;
     run(
         incoming,

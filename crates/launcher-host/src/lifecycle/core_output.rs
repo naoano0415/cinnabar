@@ -152,6 +152,7 @@ pub fn install(config: Config) -> io::Result<()> {
 /// watched. Without them stderr is discarded and the level is the core's default, info. The
 /// role decides stdin and stdout, so `command` carries only the program and arguments.
 pub fn spawn(command: &mut Command, role: CoreRole) -> io::Result<Spawned> {
+    crate::proxy::apply_to_core_command(command);
     match INSTALLED.get() {
         Some(output) => output.spawn(command, role),
         None => CoreOutput::uninstalled().spawn(command, role),

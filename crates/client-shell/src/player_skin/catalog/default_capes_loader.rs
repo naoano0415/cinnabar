@@ -58,10 +58,10 @@ pub fn refresh(layout: &InstallLayout) {
         return;
     };
     runtime.block_on(async {
-        let Ok(client) = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(8))
-            .build()
-        else {
+        let Ok(client) = launcher_host::proxy::apply_to_reqwest(
+            reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)),
+        )
+        .build() else {
             return;
         };
         let mut jobs = tokio::task::JoinSet::new();

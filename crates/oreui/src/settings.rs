@@ -11,6 +11,7 @@ mod mods;
 mod navigation;
 pub(super) mod picker;
 mod presets;
+mod proxy;
 mod renderer;
 mod resources;
 mod search;

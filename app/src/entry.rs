@@ -48,6 +48,7 @@ pub(crate) fn dispatch() {
     match ClientArgs::parse_env() {
         Ok(ParseOutcome::Help) => print!("{}", cinnabar::args::HELP),
         Ok(ParseOutcome::Run(args)) => {
+            launcher_host::proxy::set_cli_override(args.socks5_proxy.clone());
             // Before anything can start wgpu, which reads the variable this sets.
             #[cfg(windows)]
             lifecycle::dx12_shaders::persist_dx12_shaders();

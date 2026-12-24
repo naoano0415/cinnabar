@@ -48,6 +48,8 @@ func HTTPClient(ctx context.Context, client *http.Client) *http.Client {
 }
 
 // RoundTrip times DNS, TCP, TLS and response headers without consuming the response.
+func (p joinProfileTransport) Unwrap() http.RoundTripper { return p.base }
+
 func (p joinProfileTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	ctx := r.Context()
 	if !slog.Default().Enabled(ctx, slog.LevelDebug) || ctx.Value(httpProfileKey{}) != nil {

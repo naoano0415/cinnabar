@@ -19,6 +19,7 @@ import (
 	"github.com/hashimthearab/rust-mcbe/core/internal/bridgecontract"
 	"github.com/hashimthearab/rust-mcbe/core/internal/joinprofile"
 	"github.com/hashimthearab/rust-mcbe/core/internal/redact"
+	"github.com/hashimthearab/rust-mcbe/core/internal/socks5"
 	"github.com/sandertv/gophertunnel/minecraft"
 	"github.com/sandertv/gophertunnel/minecraft/p2p"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/login"
@@ -46,7 +47,13 @@ const (
 const remoteMaxMTU = 1400
 
 // remoteRakNet dials a server over RakNet without probing it for NetherNet.
-func remoteRakNet() minecraft.RakNet { return minecraft.RakNet{MaxMTU: remoteMaxMTU} }
+func remoteRakNet() minecraft.RakNet {
+	rn := minecraft.RakNet{MaxMTU: remoteMaxMTU}
+	if cfg := socks5.Default(); cfg != nil {
+		rn.UpstreamDialer = socks5.RakNetUpstreamDialer{Config: cfg}
+	}
+	return rn
+}
 
 // rakNetConnectBudget is how long vanilla gives a RakNet connection: 12 offline attempts 500 ms
 // apart, then 10 s for the server to accept the connection request.

@@ -106,6 +106,10 @@ impl MenuRuntime {
             MenuField::WorldOption(id) => &self.worlds.local_ui.options[&id],
             MenuField::SkinName => &self.text.skin_name,
             MenuField::MacroCommand(slot) => &self.text.macro_commands[slot],
+            MenuField::ProxyHost => &self.text.proxy_host,
+            MenuField::ProxyPort => &self.text.proxy_port,
+            MenuField::ProxyUsername => &self.text.proxy_username,
+            MenuField::ProxyPassword => &self.text.proxy_password,
         }
     }
 
@@ -128,6 +132,10 @@ impl MenuRuntime {
                 .expect("numeric world option"),
             MenuField::SkinName => &mut self.text.skin_name,
             MenuField::MacroCommand(slot) => &mut self.text.macro_commands[slot],
+            MenuField::ProxyHost => &mut self.text.proxy_host,
+            MenuField::ProxyPort => &mut self.text.proxy_port,
+            MenuField::ProxyUsername => &mut self.text.proxy_username,
+            MenuField::ProxyPassword => &mut self.text.proxy_password,
         }
     }
 
@@ -164,6 +172,15 @@ impl MenuRuntime {
         edit(self.editor_mut(field));
         if let MenuField::MacroCommand(slot) = field {
             self.sync_macro_command(slot);
+        }
+        if matches!(
+            field,
+            MenuField::ProxyHost
+                | MenuField::ProxyPort
+                | MenuField::ProxyUsername
+                | MenuField::ProxyPassword
+        ) {
+            self.sync_proxy_settings();
         }
         if field == MenuField::RealmCode
             && let Some(state) = &mut self.catalog.realm_membership.state

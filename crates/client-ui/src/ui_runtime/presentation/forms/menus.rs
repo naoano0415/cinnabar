@@ -260,7 +260,11 @@ impl UiPresentationRuntime {
                     | launcher::menu::MenuField::SettingsQuery
                     | launcher::menu::MenuField::SkinName
                     | launcher::menu::MenuField::RealmCode
-                    | launcher::menu::MenuField::MacroCommand(_) => {
+                    | launcher::menu::MenuField::MacroCommand(_)
+                    | launcher::menu::MenuField::ProxyHost
+                    | launcher::menu::MenuField::ProxyPort
+                    | launcher::menu::MenuField::ProxyUsername
+                    | launcher::menu::MenuField::ProxyPassword => {
                         return None;
                     }
                 }))

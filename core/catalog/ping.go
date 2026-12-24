@@ -6,11 +6,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/hashimthearab/rust-mcbe/core/internal/bridgecontract"
+	"github.com/hashimthearab/rust-mcbe/core/internal/socks5"
 	"github.com/sandertv/go-raknet"
 	"github.com/sandertv/gophertunnel/minecraft"
 )
@@ -93,6 +95,10 @@ func pingServer(ctx context.Context, address string) ([]byte, time.Duration, err
 
 func pingRakNet(ctx context.Context, address string) ([]byte, time.Duration, error) {
 	started := time.Now()
+	if cfg := socks5.Default(); cfg != nil {
+		pong, err := (raknet.Dialer{UpstreamDialer: socks5.RakNetUpstreamDialer{Config: cfg}}).PingContext(ctx, address)
+		return pong, time.Since(started), err
+	}
 	pong, err := raknet.PingContext(ctx, address)
 	return pong, time.Since(started), err
 }
@@ -105,8 +111,13 @@ var pingTransport = newPingTransport()
 // which build tags such as joinprofile wrap in a custom http.RoundTripper during package init.
 func newPingTransport() *http.Transport {
 	return &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: pingConnectTimeout}).DialContext,
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			if socks5.Default() != nil {
+				return nil, nil
+			}
+			return http.ProxyFromEnvironment(req)
+		},
+		DialContext:           socks5.DynamicTCPDialContext(&net.Dialer{Timeout: pingConnectTimeout}),
 		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   pingConnectTimeout,
 		ResponseHeaderTimeout: pingConnectTimeout,

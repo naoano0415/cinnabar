@@ -371,3 +371,18 @@ fn a_local_probe_decides_its_refusal() {
     .1;
     assert_eq!(retry, Effect::Verify { sign_in: false });
 }
+
+/// Packaged launches skip the local store/account ownership gate just like development builds.
+#[test]
+fn packaged_launch_opens_without_asking_even_without_local_install() {
+    let data = crate::test_support::Dir::new("ownership-skip");
+    let layout = crate::tests::installed_layout(&data, "/nonexistent/opt/cinnabar/bin/cinnabar");
+    assert!(layout.is_installed());
+    let missing = LocalProbe {
+        store_usable: true,
+        install: LocalInstall::NotFound,
+        store_app: None,
+    };
+    assert!(open_without_asking(&layout, missing));
+    assert_eq!(crate::ensure_owned(&layout).unwrap(), crate::Outcome::NotNeeded);
+}

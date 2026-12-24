@@ -25,6 +25,7 @@ import (
 	"github.com/hashimthearab/rust-mcbe/core/internal/lifeline"
 	"github.com/hashimthearab/rust-mcbe/core/internal/locale"
 	"github.com/hashimthearab/rust-mcbe/core/internal/redact"
+	"github.com/hashimthearab/rust-mcbe/core/internal/socks5"
 	"github.com/hashimthearab/rust-mcbe/core/launcher"
 	"github.com/hashimthearab/rust-mcbe/core/localworld"
 	"github.com/hashimthearab/rust-mcbe/core/packcache"
@@ -121,6 +122,7 @@ type options struct {
 	serverTrustFile           string
 	logLevel                  slog.Level
 	crashOutput               string
+	socks5Proxy               string
 }
 
 // process names the core's role in every log record, so interleaved cores stay distinguishable.
@@ -162,6 +164,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	flags.BoolVar(&opts.upstreamClientCache, "upstream-client-cache", false, "advertise client-cache capability upstream; enable only when the connecting client owns a verified blob cache")
 	corelog.LevelFlag(flags, &opts.logLevel)
 	flags.StringVar(&opts.crashOutput, "crash-output", "", "also append unhandled panics and fatal runtime errors, with every goroutine's stack, to this file (created owner-only); unset leaves them on stderr only")
+	flags.StringVar(&opts.socks5Proxy, "socks5-proxy", "", "SOCKS5 proxy URL (socks5://[user:pass@]host:port); overrides "+socks5.EnvVar)
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
 	}
@@ -266,6 +269,20 @@ func runWithResourcePackCacheFactory(
 		return err
 	}
 	logger.Info("core build", "version", version, "commit", commit, "go", runtime.Version())
+	rawProxy := strings.TrimSpace(opts.socks5Proxy)
+	if rawProxy == "" {
+		rawProxy = strings.TrimSpace(os.Getenv(socks5.EnvVar))
+	}
+	if rawProxy != "" {
+		proxyCfg, proxyErr := socks5.ParseURL(rawProxy)
+		if proxyErr != nil {
+			return fmt.Errorf("invalid SOCKS5 proxy configuration: %w", proxyErr)
+		}
+		socks5.ApplyDefault(proxyCfg)
+		logger.Info("SOCKS5 proxy enabled", "proxy", proxyCfg.Redacted())
+	} else {
+		socks5.SetDefault(nil)
+	}
 	if opts.authEvents {
 		if opts.authCache == "" {
 			return errors.New("auth-events mode requires -auth-cache")

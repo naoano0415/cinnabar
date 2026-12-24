@@ -346,10 +346,12 @@ async fn fetch_library(
     provisioner: &Provisioner,
     cancel: &Cancel,
 ) -> Result<Vec<u8>, WorldError> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(super::download::AGENT)
-        .build()
+    let client = crate::proxy::apply_to_reqwest(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(super::download::AGENT),
+    )
+    .build()
         .map_err(|error| failed(error.to_string()))?;
     let mut response = bounded(
         client.get(pin.library_url()).send(),

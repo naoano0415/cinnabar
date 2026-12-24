@@ -487,6 +487,8 @@ pub struct MenuView {
     pub storage_query: String,
     /// Command box drafts, including invalid edits that have not been saved.
     pub macro_commands: Option<[String; super::settings_options::COMMAND_MACRO_COUNT]>,
+    /// SOCKS5 proxy text-box drafts shown in Settings.
+    pub proxy_draft: Option<crate::proxy::ProxyDraft>,
     pub message: Option<String>,
     /// Localized server-authored reason projected by the gameplay UI.
     pub death_reason: String,
@@ -772,6 +774,7 @@ impl MenuView {
             address: String::new(),
             port: String::new(),
             macro_commands: None,
+            proxy_draft: None,
             message: None,
             death_reason: String::new(),
             death_loading: false,

@@ -17,6 +17,7 @@ Usage: cinnabar [OPTIONS] [PACK.mcpack|PACK.mcaddon|PACK.zip]...
 
 Options:
   --address <HOST:PORT>       Directly launch the Go core and join a server
+  --socks5-proxy <URL>        Route network traffic via SOCKS5 (socks5://[user:pass@]host:port)
   --socket-dir <PATH>          Override the platform runtime socket directory
   --import-pack <PATH>        Import an optional global resource pack
   --assets <PATH>              Compiled vanilla asset blob
@@ -105,6 +106,8 @@ pub struct ClientArgs {
     /// Optional upstream address for the fast direct-connect path. Without it
     /// (and without an explicit socket directory) the client opens the menu.
     pub address: Option<String>,
+    /// Optional SOCKS5 proxy URL overriding environment and saved settings.
+    pub socks5_proxy: Option<String>,
     pub socket_dir: PathBuf,
     pub socket_dir_explicit: bool,
     pub assets: Option<PathBuf>,
@@ -157,6 +160,7 @@ impl Default for ClientArgs {
     fn default() -> Self {
         Self {
             address: None,
+            socks5_proxy: None,
             socket_dir: PathBuf::from(".local/run"),
             socket_dir_explicit: false,
             assets: None,
@@ -260,6 +264,9 @@ pub enum ArgsError {
 
     #[error("--display-name cannot be empty")]
     EmptyDisplayName,
+
+    #[error("--socks5-proxy is invalid: {0}")]
+    InvalidSocks5Proxy(String),
 
     #[error("--vsync and --no-vsync cannot be used together")]
     ConflictingVsyncFlags,
@@ -388,6 +395,16 @@ impl ClientArgs {
                         return Err(ArgsError::MissingValue { flag: "--address" });
                     }
                     parsed.address = Some(value);
+                }
+                Some("--socks5-proxy" | "-socks5-proxy") => {
+                    let value = next_value(&mut arguments, "--socks5-proxy")?
+                        .into_string()
+                        .map_err(|_| ArgsError::InvalidUtf8 {
+                            flag: "--socks5-proxy",
+                        })?;
+                    let normalized = launcher::proxy::parse_proxy_url(&value)
+                        .map_err(ArgsError::InvalidSocks5Proxy)?;
+                    parsed.socks5_proxy = Some(normalized);
                 }
                 Some("--socket-dir") => {
                     parsed.socket_dir_explicit = true;

@@ -757,6 +757,11 @@ impl MenuRuntime {
             | MenuAction::SettingsKey(_)
             | MenuAction::SettingsResetKey(_)
             | MenuAction::SettingsMacroCommand(_)
+            | MenuAction::SettingsProxyToggle
+            | MenuAction::SettingsProxyHost
+            | MenuAction::SettingsProxyPort
+            | MenuAction::SettingsProxyUsername
+            | MenuAction::SettingsProxyPassword
             | MenuAction::SettingsResetChat
             | MenuAction::SettingsAdvancedGraphics
             | MenuAction::EditTouchControls) => self.activate_settings(action),

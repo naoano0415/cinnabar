@@ -15,10 +15,10 @@ env:
   CARGO_BUILD_BUILD_DIR: "{workspace-root}/target"
 
 jobs:
-  verify-and-build-windows:
-    name: Verify & Build Windows x64
+  verify:
+    name: Verify Go & Rust Tests
     runs-on: windows-2025
-    timeout-minutes: 120
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -31,6 +31,9 @@ jobs:
         run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: verify
+          cache-on-failure: true
 
       - uses: actions/setup-go@v6
         with:
@@ -51,9 +54,35 @@ jobs:
           cargo test -p launcher proxy
           cargo test -p first-run ownership
 
+  build-windows-release:
+    name: Build Windows x64 Release
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+          cache-on-failure: true
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "stable"
+          cache: true
+          cache-dependency-path: core/go.sum
+
       - name: Build Windows release binaries
         run: |
-          CINNABAR_BUILD_COMMIT="$(git rev-parse HEAD)" cargo build --release --no-default-features -p cinnabar --bin cinnabar -p shaderpack-worker --bin cinnabar-shaderpack-worker -p asset-compiler --bin assetc
+          CINNABAR_BUILD_COMMIT="$(git rev-parse HEAD)" cargo build --release --no-default-features -p cinnabar --bin cinnabar -p shaderpack-worker --bin shaderpack-worker -p asset-compiler --bin assetc
           go -C core build -trimpath -ldflags "-s -w" -o "../target/release/bedrock-core.exe" ./cmd/bedrock-core
           pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/fetch-dxc.ps1 -Out target/release
 
@@ -65,7 +94,7 @@ jobs:
           $files = @(
             "target/release/cinnabar.exe",
             "target/release/bedrock-core.exe",
-            "target/release/cinnabar-shaderpack-worker.exe",
+            "target/release/shaderpack-worker.exe",
             "target/release/assetc.exe",
             "target/release/dxcompiler.dll",
             "target/release/dxil.dll",

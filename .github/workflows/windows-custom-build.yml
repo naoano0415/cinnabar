@@ -30,10 +30,13 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
 
+      - uses: Swatinem/rust-cache@v2
+
       - uses: actions/setup-go@v6
         with:
           go-version: "stable"
           cache: true
+          cache-dependency-path: core/go.sum
 
       - name: Go vet and unit tests (SOCKS5 + catalog + core)
         run: |

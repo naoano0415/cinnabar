@@ -8,6 +8,7 @@ mod fixture_client {
         pub struct ClientArgs {
             pub assets: Option<()>,
             pub replay: Option<()>,
+            pub socks5_proxy: Option<String>,
         }
         pub enum ParseOutcome {
             Help,
@@ -19,6 +20,7 @@ mod fixture_client {
                 Ok(ParseOutcome::Run(Box::new(Self {
                     assets: None,
                     replay: None,
+                    socks5_proxy: None,
                 })))
             }
         }

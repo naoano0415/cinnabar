@@ -204,8 +204,8 @@ jobs:
               -channel beta \
               -build-number "$GITHUB_RUN_NUMBER" \
               -notes-url "${{ github.server_url }}/${{ github.repository }}/releases/tag/$RELEASE_TAG" \
-              -artifact "windows-user-x86_64=$base/$user_payload=$dist/$user_payload" \
-              -artifact "windows-x86_64=$base/$mach_payload=$dist/$mach_payload" \
+              -artifact "windows-user-x86_64=$base/$user_payload=$RELEASE_DIST\\$user_payload" \
+              -artifact "windows-x86_64=$base/$mach_payload=$RELEASE_DIST\\$mach_payload" \
               > "$dist/update-beta.json"
           else
             echo "::warning::CINNABAR_UPDATE_SIGNING_KEY is unset; skipping signed update-beta.json"

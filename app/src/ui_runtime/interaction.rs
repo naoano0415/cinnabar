@@ -7,8 +7,10 @@ pub(super) mod command_macros;
 mod drop_swing;
 pub(crate) mod input_capture;
 pub(crate) mod inventory;
+mod menu_cancel;
 mod screen_text;
 pub(crate) use chat::drive_chat_ui_actions;
+pub(crate) use inventory::drive_inventory_ui_actions;
 
 use bevy::{
     ecs::message::{MessageCursor, Messages},
@@ -16,15 +18,12 @@ use bevy::{
         ButtonState,
         gamepad::{Gamepad, GamepadButton},
         keyboard::KeyboardInput,
-        mouse::{
-            AccumulatedMouseMotion, AccumulatedMouseScroll, MouseButtonInput, MouseScrollUnit,
-            MouseWheel,
-        },
+        mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit},
     },
     math::Vec2,
     prelude::{
-        ButtonInput, KeyCode, Local, MessageReader, MouseButton, Query, Res, ResMut, Single, Time,
-        With,
+        ButtonInput, DetectChangesMut, KeyCode, Local, MessageReader, MouseButton, Query, Res,
+        ResMut, Single, Time, With,
     },
     time::Real,
     window::{CursorOptions, PrimaryWindow, Window, WindowEvent},
@@ -71,93 +70,15 @@ pub(crate) fn dispatch_bound_inventory_hotbar(
     matched
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn drive_inventory_ui_actions(
-    mut player_runtime: bevy::prelude::ResMut<client_state::PlayerRuntime>,
-    time: Option<Res<Time<Real>>>,
-    window: Single<&Window, With<PrimaryWindow>>,
-    menu: Option<Res<client_shell::menu::MenuRuntime>>,
-    mut mouse_buttons: ResMut<ButtonInput<MouseButton>>,
-    mouse_messages: Option<Res<Messages<MouseButtonInput>>>,
-    mut release_cursor: Local<MessageCursor<MouseButtonInput>>,
-    wheel_messages: Option<Res<Messages<MouseWheel>>>,
-    mut wheel_cursor: Local<MessageCursor<MouseWheel>>,
-    presentation: Res<UiPresentationResource>,
-    mut runtime: ResMut<UiRuntimeResource>,
-    mut focus: Option<ResMut<client_state::CursorFocus>>,
-    driven: Option<Res<client_state::DrivenInput>>,
-    consent: Option<Res<client_state::ConsentInput>>,
-    owner: InputOwner,
+/// The inventory binding also exits an open reader.
+fn toggle_inventory(
+    player: &mut player_state::PlayerState,
+    runtime: &mut UiRuntime,
+    authority: Option<&client_world::WorldAuthority>,
 ) {
-    let input_available = !consent.is_some_and(|consent| consent.0)
-        && (driven.is_some()
-            || (window.focused && focus.as_ref().is_none_or(|focus| focus.available())));
-    let notches: Vec<(f32, MouseScrollUnit)> = wheel_messages
-        .as_deref()
-        .map(|messages| {
-            wheel_cursor
-                .read(messages)
-                .map(|event| (event.y, event.unit))
-                .collect()
-        })
-        .unwrap_or_default();
-    // Button state is reset below while the inventory owns the pointer, so a later
-    // physical release no longer surfaces as `just_released`; read raw edges too.
-    let (mut primary_edge, mut secondary_edge) = (None, None);
-    if let Some(messages) = mouse_messages.as_deref() {
-        for input in release_cursor.read(messages) {
-            match input.button {
-                MouseButton::Left => primary_edge = Some(input.state),
-                MouseButton::Right => secondary_edge = Some(input.state),
-                _ => {}
-            }
-        }
+    if !runtime.inventory_open() || runtime.commit_book(false) {
+        runtime.toggle_inventory(player, authority.map(|world| world.inventory_ui()));
     }
-    // Presses are this frame's only; modifiers stay held across frames.
-    let (presses, shift, control) = if runtime.inventory_keys().has_presses() {
-        runtime.inventory_keys_mut().take_frame()
-    } else {
-        let (shift, control) = runtime.inventory_keys().modifiers();
-        (Vec::new(), shift, control)
-    };
-    let frame = owner.frame(&runtime, &player_runtime, menu.as_deref());
-    if menu.as_ref().is_some_and(|menu| menu.is_visible())
-        || !runtime.inventory_open()
-        || !input_available
-        || !frame.reads(|scene| scene == Scene::Container)
-    {
-        client_shell::ui_resources::update(&mut runtime, |runtime| {
-            runtime.release_container_pointer()
-        });
-        return;
-    }
-    // ButtonInput retains both edge flags for a release followed by a press.
-    // The last raw edge decides whether that new inventory gesture remains held.
-    if primary_edge == Some(ButtonState::Pressed) {
-        mouse_buttons.clear_just_released(MouseButton::Left);
-    }
-    if secondary_edge == Some(ButtonState::Pressed) {
-        mouse_buttons.clear_just_released(MouseButton::Right);
-    }
-    let now_millis = time.map_or(0, |time| {
-        u64::try_from(time.elapsed().as_millis()).unwrap_or(u64::MAX)
-    });
-    inventory::apply_inventory_pointer(
-        &mut player_runtime,
-        &mut runtime,
-        &window,
-        &presentation,
-        menu.as_deref(),
-        &mut mouse_buttons,
-        (
-            primary_edge == Some(ButtonState::Released),
-            secondary_edge == Some(ButtonState::Released),
-        ),
-        (presses, shift, control),
-        &notches,
-        focus.as_deref_mut(),
-        now_millis,
-    );
 }
 
 /// Routes one press against the screen in force now. A press bound to a screen toggle triggers
@@ -191,18 +112,16 @@ fn route_press(
         .is_some_and(|view| view.mod_ui().mod_view_shown());
     // Menu Cancel outranks a hotbar slot if a saved layout binds both to one button; remapping
     // either in Controls leaves the button on one of them.
-    let cancel = menu_cancel_button(menu, button);
-    let view = presentation.as_deref().map(|view| &view.0);
-    if cancel && inventory::handle_menu_cancel(player_runtime, runtime, view) {
-        return (PressRoute::Binding, true);
-    }
-    if cancel && chat::handle_menu_cancel(runtime, presentation.map(|view| &mut view.0)) {
-        return (PressRoute::Binding, false);
+    if menu_cancel_button(menu, button)
+        && let Some(cancelled) = menu_cancel::cancel_screen(player_runtime, runtime, presentation)
+    {
+        let inventory = cancelled == menu_cancel::Cancelled::Inventory;
+        return (PressRoute::Binding, inventory);
     }
     if !runtime.chat_focused() && (!runtime.screen_state().text_focused() || mod_view) && !mod_text
     {
         if binding_mouse_button(menu, BindingId::Inventory, button) {
-            runtime.toggle_inventory(player_runtime, authority.map(|world| world.inventory_ui()));
+            toggle_inventory(player_runtime, runtime, authority);
             return (PressRoute::Binding, true);
         }
         if !runtime.inventory_open() {
@@ -253,7 +172,7 @@ pub(crate) fn inventory_consumes_key(
 )]
 pub(crate) fn drive_chat_keyboard_input(
     mut player_runtime: bevy::prelude::ResMut<client_state::PlayerRuntime>,
-    gamepads: Query<&Gamepad>,
+    mut gamepads: Query<&mut Gamepad>,
     mut keyboard_messages: MessageReader<KeyboardInput>,
     time: Res<Time<Real>>,
     window: Single<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
@@ -265,10 +184,11 @@ pub(crate) fn drive_chat_keyboard_input(
     mut presentation: Option<ResMut<UiPresentationResource>>,
     mut clipboard: Option<ResMut<client_shell::menu::MenuClipboard>>,
     mut modifiers: Local<ButtonInput<KeyCode>>,
-    (owner, driven, world): (
+    (owner, driven, world, movement): (
         InputOwner,
         Option<Res<client_state::DrivenInput>>,
         Option<Res<session_world::ClientWorld>>,
+        Option<Res<client_interaction::movement::MovementTicker>>,
     ),
     mut focus: Option<ResMut<client_state::CursorFocus>>,
     (window_events, mut window_cursor, mut semantic): (
@@ -287,10 +207,22 @@ pub(crate) fn drive_chat_keyboard_input(
         !menu_cancel_button(menu.as_deref(), *button) || mouse_buttons.just_pressed(*button)
     });
     let (window, mut cursor) = window.into_inner();
-    let authority = world
-        .as_deref()
-        .and_then(|world| world.stream())
-        .map(|stream| stream.authority());
+    let stream = world.as_deref().and_then(|world| world.stream());
+    if runtime.inventory_open()
+        && let (Some(stream), Some(movement)) = (stream, movement)
+        && runtime.bypass_change_detection().tick_lectern(
+            player_runtime.bypass_change_detection(),
+            stream.authority().inventory_ui(),
+            movement.completed_tick(),
+            || stream.committed_sequence(),
+        )
+    {
+        runtime.set_changed();
+        if !runtime.inventory_open() {
+            player_runtime.set_changed();
+        }
+    }
+    let authority = stream.map(|stream| stream.authority());
     let input_available = driven.is_some()
         || (window.focused && focus.as_ref().is_none_or(|focus| focus.available()));
     let frame = owner.frame(&runtime, &player_runtime, menu.as_deref());
@@ -459,33 +391,36 @@ pub(crate) fn drive_chat_keyboard_input(
     if mouse_bindings
         && !platform_back
         && let Some(button) = menu_cancel_mouse(menu.as_deref(), &mouse_buttons)
+        && let Some(cancelled) =
+            menu_cancel::cancel_screen(&mut player_runtime, &mut runtime, presentation.as_mut())
     {
-        let inventory_cancelled = inventory::handle_menu_cancel(
-            &mut player_runtime,
-            &mut runtime,
-            presentation.as_deref().map(|view| &view.0),
-        );
-        if inventory_cancelled
-            || chat::handle_menu_cancel(
-                &mut runtime,
-                presentation.as_deref_mut().map(|view| &mut view.0),
-            )
-        {
-            dismissed |= !runtime.ui_focused(&player_runtime);
-            inventory_ownership_changed |= inventory_cancelled;
-            consumed_gameplay = true;
-            mouse_buttons.clear_just_pressed(button);
-        }
+        dismissed |= !runtime.ui_focused(&player_runtime);
+        inventory_ownership_changed |= cancelled == menu_cancel::Cancelled::Inventory;
+        consumed_gameplay = true;
+        mouse_buttons.clear_just_pressed(button);
     }
-    if !runtime.chat_focused() && (!runtime.screen_state().text_focused() || mod_view) && !mod_text
+    // `drive_chat_ui_actions` already gave chat its controller buttons this frame.
+    let controller_cancelled = menu_cancel::cancel_container_from_controller(
+        &mut gamepads,
+        menu.as_deref(),
+        &mut player_runtime,
+        &mut runtime,
+        presentation.as_deref().map(|view| &*view.0),
+    );
+    let gamepads = gamepads.as_readonly();
+    if controller_cancelled {
+        dismissed |= !runtime.ui_focused(&player_runtime);
+        inventory_ownership_changed = true;
+        consumed_gameplay = true;
+    } else if !runtime.chat_focused()
+        && (!runtime.screen_state().text_focused() || mod_view)
+        && !mod_text
     {
         if (mouse_bindings && binding_mouse(menu.as_deref(), BindingId::Inventory, &mouse_buttons))
-            || binding_gamepad(menu.as_deref(), BindingId::Inventory, &gamepads)
+            || ((!runtime.inventory_open() || mod_view)
+                && binding_gamepad(menu.as_deref(), BindingId::Inventory, &gamepads))
         {
-            runtime.toggle_inventory(
-                &mut player_runtime,
-                authority.map(|world| world.inventory_ui()),
-            );
+            toggle_inventory(&mut player_runtime, &mut runtime, authority);
             dismissed |= !runtime.inventory_open();
             inventory_ownership_changed = true;
             consumed_gameplay = true;
@@ -552,7 +487,7 @@ pub(crate) fn drive_chat_keyboard_input(
                         &mut player_runtime,
                         &mut runtime,
                         window,
-                        presentation.as_deref().map(|view| &view.0),
+                        presentation.as_deref().map(|view| &*view.0),
                         menu.as_deref(),
                         focus.as_deref_mut(),
                         &time,
@@ -567,23 +502,17 @@ pub(crate) fn drive_chat_keyboard_input(
         }
         if crate::ui_runtime::platform_back::is_platform_back(input) {
             // Back cancels like a Menu Cancel press; a held key never cancels twice.
-            if !input.repeat {
-                let inventory_cancelled = inventory::handle_menu_cancel(
+            if !input.repeat
+                && let Some(cancelled) = menu_cancel::cancel_screen(
                     &mut player_runtime,
                     &mut runtime,
-                    presentation.as_deref().map(|view| &view.0),
-                );
-                if inventory_cancelled
-                    || chat::handle_menu_cancel(
-                        &mut runtime,
-                        presentation.as_deref_mut().map(|view| &mut view.0),
-                    )
-                {
-                    dismissed |= !runtime.ui_focused(&player_runtime);
-                    inventory_ownership_changed |= inventory_cancelled;
-                    consumed_gameplay = true;
-                    mouse_buttons.clear_just_pressed(client_shell::physical_input::PLATFORM_BACK);
-                }
+                    presentation.as_mut(),
+                )
+            {
+                dismissed |= !runtime.ui_focused(&player_runtime);
+                inventory_ownership_changed |= cancelled == menu_cancel::Cancelled::Inventory;
+                consumed_gameplay = true;
+                mouse_buttons.clear_just_pressed(client_shell::physical_input::PLATFORM_BACK);
             }
             continue;
         }
@@ -625,6 +554,10 @@ pub(crate) fn drive_chat_keyboard_input(
                 continue;
             }
             if runtime.screen_state().text_focused() && !mod_view {
+                let screen = runtime.screen_state();
+                let recipe_search = (screen.search_focused
+                    && player_runtime.inventory.ledger().has_last_crafted_output())
+                .then(|| screen.search.clone());
                 // A text field owns typed text, including `e`.
                 match chat_modifiers::text_key(input) {
                     KeyCode::Escape if !input.repeat => {
@@ -642,6 +575,9 @@ pub(crate) fn drive_chat_keyboard_input(
                             .get_pressed()
                             .map(|key| keyboard_key(*key))
                             .collect::<Vec<_>>(),
+                        presentation
+                            .as_deref()
+                            .and_then(|view| view.container_edit_layout()),
                         clipboard.as_deref_mut(),
                     ) => {}
                     KeyCode::Backspace => runtime.screen_state_mut().backspace_text(),
@@ -653,6 +589,12 @@ pub(crate) fn drive_chat_keyboard_input(
                         }
                     }
                 }
+                if recipe_search.is_some_and(|before| before != runtime.screen_state().search) {
+                    player_runtime
+                        .inventory
+                        .ledger_mut()
+                        .clear_last_crafted_output();
+                }
                 dismissed |= !runtime.inventory_open();
                 continue;
             }
@@ -663,10 +605,7 @@ pub(crate) fn drive_chat_keyboard_input(
                         || menu_cancel_key(menu.as_deref(), key)
                         || binding_key(menu.as_deref(), BindingId::Inventory, key)) => {}
                 key if binding_key(menu.as_deref(), BindingId::Inventory, key) => {
-                    runtime.toggle_inventory(
-                        &mut player_runtime,
-                        authority.map(|world| world.inventory_ui()),
-                    );
+                    toggle_inventory(&mut player_runtime, &mut runtime, authority);
                     inventory_ownership_changed = true;
                 }
                 // Escape returns from a player mod's view to the container, and the hidden
@@ -674,8 +613,11 @@ pub(crate) fn drive_chat_keyboard_input(
                 KeyCode::Escape if mod_view => {}
                 _ if mod_view => {}
                 key if key == KeyCode::Escape || menu_cancel_key(menu.as_deref(), key) => {
-                    runtime.close_inventory(&mut player_runtime);
-                    inventory_ownership_changed = true;
+                    inventory_ownership_changed |= inventory::handle_menu_cancel(
+                        &mut player_runtime,
+                        &mut runtime,
+                        presentation.as_deref().map(|view| &*view.0),
+                    );
                 }
                 key => runtime.inventory_keys_mut().press(keyboard_key(key)),
             }
@@ -721,10 +663,7 @@ pub(crate) fn drive_chat_keyboard_input(
             }
             match input.key_code {
                 key if binding_key(menu.as_deref(), BindingId::Inventory, key) => {
-                    runtime.toggle_inventory(
-                        &mut player_runtime,
-                        authority.map(|world| world.inventory_ui()),
-                    );
+                    toggle_inventory(&mut player_runtime, &mut runtime, authority);
                     inventory_ownership_changed = true;
                     consumed_gameplay = true;
                 }
@@ -875,7 +814,7 @@ pub(crate) fn drive_chat_keyboard_input(
             if menu_cancel_button(menu.as_deref(), button)
                 && inventory::accepts_menu_cancel(
                     &runtime,
-                    presentation.as_deref().map(|view| &view.0),
+                    presentation.as_deref().map(|view| &*view.0),
                 )
             {
                 for earlier in deferred_inventory.drain(..) {
@@ -884,7 +823,7 @@ pub(crate) fn drive_chat_keyboard_input(
                         &mut player_runtime,
                         &mut runtime,
                         window,
-                        presentation.as_deref().map(|view| &view.0),
+                        presentation.as_deref().map(|view| &*view.0),
                         menu.as_deref(),
                         focus.as_deref_mut(),
                         &time,
@@ -923,7 +862,7 @@ pub(crate) fn drive_chat_keyboard_input(
                         &mut player_runtime,
                         &mut runtime,
                         window,
-                        presentation.as_deref().map(|view| &view.0),
+                        presentation.as_deref().map(|view| &*view.0),
                         menu.as_deref(),
                         focus.as_deref_mut(),
                         &time,

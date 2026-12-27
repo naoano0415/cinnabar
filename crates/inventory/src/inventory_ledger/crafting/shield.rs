@@ -94,9 +94,8 @@ impl PlayerInventoryLedger {
             }
             consumed.push((cell, 1, id));
         }
-        let request_id = self.peek_request_id()?;
         let mut created = recipe.output.clone();
-        created.stack_network_id = request_id;
+        created.stack_network_id = self.created_stack_id()?;
         let entry = self
             .negotiated_item_entry(created.network_id)
             .ok_or(InventoryGestureError::InvalidRequest)?;
@@ -118,6 +117,8 @@ impl PlayerInventoryLedger {
             },
             sink,
         )?;
-        self.submit(submission)
+        let request = self.submit(submission)?;
+        self.record_book_result(None);
+        Ok(request)
     }
 }

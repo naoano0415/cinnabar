@@ -10,6 +10,7 @@ pub(in crate::chunk) struct GpuChunkAllocation {
     pub(in crate::chunk) generation: u64,
     pub(in crate::chunk) tint_identity: ChunkBiomeTintIdentity,
     pub(in crate::chunk) quad_range: Range<u32>,
+    pub(in crate::chunk) model_layout: Option<Arc<super::model_layout::ModelLayout>>,
     pub(in crate::chunk) cube_layout: CubeQuadLayout, // validated against the GPU material table
     pub(in crate::chunk) cube_lighting_range: Option<Range<u32>>,
     pub(in crate::chunk) model_range: Option<Range<u32>>,
@@ -25,6 +26,17 @@ pub(in crate::chunk) struct GpuChunkAllocation {
     /// sub-chunk with no transparent model; such water is drawn without a sort.
     pub(in crate::chunk) order_independent_liquid: bool,
     pub(in crate::chunk) metadata_index: u32,
+}
+
+impl GpuChunkAllocation {
+    /// The entity alone can outlive its geometry.
+    pub(in crate::chunk) fn frame_identity(&self, entity: Entity) -> FrameAllocationIdentity {
+        FrameAllocationIdentity {
+            entity,
+            key: self.key,
+            generation: self.generation,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -386,9 +398,7 @@ pub(in crate::chunk) fn cube_stream_drawable(allocation: &GpuChunkAllocation) ->
 pub(in crate::chunk) fn cutout_indirect_command(
     allocation: &GpuChunkAllocation,
 ) -> Option<DrawIndexedIndirectArgs> {
-    let (cube, layout, base_vertex) = cube_draw_base(allocation)?;
-    let quads = cube.start + layout.solid_len()..cube.end;
-    (!quads.is_empty()).then(|| cube_quad_command(base_vertex, quads))
+    CubeDraws::new(allocation)?.cutout()
 }
 
 /// Draws for the solid runs whose faces can face the camera; `None` for an invalid cube stream.
@@ -396,13 +406,47 @@ pub(in crate::chunk) fn solid_indirect_commands(
     allocation: &GpuChunkAllocation,
     camera: Option<[f64; 3]>,
 ) -> Option<impl Iterator<Item = DrawIndexedIndirectArgs>> {
-    let (cube, layout, base_vertex) = cube_draw_base(allocation)?;
-    let facing = camera.map_or(meshing::FaceMask::ALL, |camera| {
-        meshing::sub_chunk_facing_faces(chunk_origin(allocation.key), camera)
-    });
-    Some(layout.solid_runs(facing).map(move |run| {
-        cube_quad_command(base_vertex, cube.start + run.start..cube.start + run.end)
-    }))
+    Some(CubeDraws::new(allocation)?.solid(allocation.key, camera))
+}
+
+/// Both cube passes share the same validated range and face layout.
+pub(in crate::chunk) struct CubeDraws {
+    cube: Range<u32>,
+    layout: CubeQuadLayout,
+    base_vertex: i32,
+}
+
+impl CubeDraws {
+    /// Rejects the whole stream if any of its shared addresses is invalid.
+    pub(in crate::chunk) fn new(allocation: &GpuChunkAllocation) -> Option<Self> {
+        let (cube, layout, base_vertex) = cube_draw_base(allocation)?;
+        Some(Self {
+            cube,
+            layout,
+            base_vertex,
+        })
+    }
+
+    /// The two-sided suffix after the solid runs.
+    pub(in crate::chunk) fn cutout(&self) -> Option<DrawIndexedIndirectArgs> {
+        let quads = self.cube.start + self.layout.solid_len()..self.cube.end;
+        (!quads.is_empty()).then(|| cube_quad_command(self.base_vertex, quads))
+    }
+
+    /// Only face selection depends on the eye.
+    pub(in crate::chunk) fn solid(
+        &self,
+        key: SubChunkKey,
+        camera: Option<[f64; 3]>,
+    ) -> impl Iterator<Item = DrawIndexedIndirectArgs> + use<> {
+        let facing = camera.map_or(meshing::FaceMask::ALL, |camera| {
+            meshing::sub_chunk_facing_faces(chunk_origin(key), camera)
+        });
+        let (base, start) = (self.base_vertex, self.cube.start);
+        self.layout
+            .solid_runs(facing)
+            .map(move |run| cube_quad_command(base, start + run.start..start + run.end))
+    }
 }
 
 pub(in crate::chunk) fn model_draw_command(
@@ -470,14 +514,12 @@ pub(in crate::chunk) fn transparent_model_direct_draw_command(
     model_draw_command(allocation, addresses)
 }
 
-pub(in crate::chunk) fn model_ref_count_for_witness(allocation: &GpuChunkAllocation) -> usize {
+fn packed_model_ref_count(allocation: &GpuChunkAllocation) -> usize {
     allocation.model_range.as_ref().map_or(0, |range| {
         range.end.saturating_sub(range.start) as usize
             / (PACKED_MODEL_REF_BYTES / GEOMETRY_STREAM_WORD_BYTES) as usize
     })
 }
-
-pub(in crate::chunk) const LEGACY_FIXED_MODEL_QUADS_PER_REF: usize = 32;
 
 pub(in crate::chunk) fn summarize_model_workload<'a>(
     allocations: impl IntoIterator<Item = &'a GpuChunkAllocation>,
@@ -492,7 +534,7 @@ pub(in crate::chunk) fn summarize_model_workload<'a>(
                     || transparent_model_direct_draw_command(allocation).is_some())
         })
         .fold(ModelWorkloadCount::default(), |mut total, allocation| {
-            let model_ref_count = model_ref_count_for_witness(allocation);
+            let model_ref_count = packed_model_ref_count(allocation);
             let model_draw_ref_count = allocation
                 .model_draw_range
                 .as_ref()
@@ -508,13 +550,6 @@ pub(in crate::chunk) fn summarize_model_workload<'a>(
             total.model_draw_ref_count = total
                 .model_draw_ref_count
                 .saturating_add(model_draw_ref_count);
-            total.legacy_fixed_slot_quad_invocations_avoided = total
-                .legacy_fixed_slot_quad_invocations_avoided
-                .saturating_add(
-                    model_ref_count
-                        .saturating_mul(LEGACY_FIXED_MODEL_QUADS_PER_REF)
-                        .saturating_sub(model_draw_ref_count),
-                );
             total
         })
 }
@@ -640,8 +675,9 @@ pub(in crate::chunk) fn build_indexed_indirect_commands<'a>(
         .collect()
 }
 
+#[derive(Default)]
 pub(in crate::chunk) struct ChunkIndirectBatch {
-    pub(in crate::chunk) visible_entities: Vec<Entity>,
+    pub(in crate::chunk) visible_entities: Arc<[Entity]>,
     pub(in crate::chunk) drawn_allocations: Vec<(Entity, FrameAllocationIdentity)>,
     pub(in crate::chunk) indirect_offset: u64,
     pub(in crate::chunk) command_count: u32,
@@ -652,16 +688,28 @@ pub(in crate::chunk) struct ChunkIndirectBatch {
 }
 
 impl ChunkIndirectBatch {
-    /// A batch over `visible_entities` whose commands the next prepare builds.
-    pub(in crate::chunk) fn new(visible_entities: Vec<Entity>) -> Self {
-        Self {
-            visible_entities,
-            drawn_allocations: Vec::new(),
-            indirect_offset: 0,
-            command_count: 0,
-            commands: Vec::new(),
-            stale: true,
+    /// Replaces the order without discarding command or evidence storage.
+    pub(in crate::chunk) fn queue(&mut self, order: Arc<[Entity]>) {
+        self.visible_entities = order;
+        self.stale = true;
+    }
+
+    /// Leaves a retained sibling untouched when only one pass changed.
+    pub(in crate::chunk) fn clear_stale(&mut self) {
+        if self.stale {
+            self.commands.clear();
+            self.drawn_allocations.clear();
         }
+    }
+
+    /// A single command and its allocation witness stay together.
+    pub(in crate::chunk) fn push(
+        &mut self,
+        identity: FrameAllocationIdentity,
+        command: DrawIndexedIndirectArgs,
+    ) {
+        self.commands.push(command);
+        self.drawn_allocations.push((identity.entity, identity));
     }
 }
 

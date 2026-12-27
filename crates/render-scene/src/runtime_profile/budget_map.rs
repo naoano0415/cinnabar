@@ -91,7 +91,9 @@ impl RuntimeStage {
     #[must_use]
     pub const fn is_frame_work(self) -> bool {
         match self.lane() {
-            FrameLane::Main | FrameLane::FrameOverhead => self.parent().is_some(),
+            FrameLane::Main | FrameLane::FrameOverhead => {
+                self.parent().is_some() && !matches!(self, Self::RenderHandoffWait)
+            }
             FrameLane::Render => !matches!(self.scope(), StageScope::LaneTotal),
             FrameLane::Gpu | FrameLane::Diagnostic => false,
         }
@@ -137,7 +139,8 @@ impl RuntimeStage {
             | Self::UiPreparation
             | Self::Particles
             | Self::Audio
-            | Self::BlockEntities => (Main, NestedUnder(Self::MainUpdate)),
+            | Self::BlockEntities
+            | Self::FarTerrain => (Main, NestedUnder(Self::MainUpdate)),
             Self::UpdateInput
             | Self::UpdateGameplay
             | Self::UpdateWorld
@@ -161,9 +164,18 @@ impl RuntimeStage {
             }
 
             Self::RenderHandoff | Self::InputPacingWait => (FrameOverhead, TopLevel),
-            Self::ChunkExtraction => (FrameOverhead, NestedUnder(Self::RenderHandoff)),
+            Self::RenderHandoffWait | Self::RenderExtract | Self::ChunkExtraction => {
+                (FrameOverhead, NestedUnder(Self::RenderHandoff))
+            }
 
             Self::RenderFrame => (Render, LaneTotal),
+            Self::RenderExtractCommands | Self::RenderPrepareAssets | Self::RenderPrepareViews => {
+                (Render, NestedUnder(Self::RenderSetup))
+            }
+            Self::RenderCreateSurfaces => (Render, NestedUnder(Self::RenderPrepareViews)),
+            Self::RenderSubmit | Self::RenderPresent | Self::RenderDevicePoll => {
+                (Render, NestedUnder(Self::RenderTail))
+            }
             Self::RenderSubmission
             | Self::RenderTail
             | Self::RenderSetup
@@ -231,6 +243,9 @@ impl RuntimeStage {
 
             Self::SurfacePreparation
             | Self::WorldService
+            | Self::MeshDependencyWait
+            | Self::MeshReadyQueueWait
+            | Self::MeshDispatchWait
             | Self::TransparentWorker
             | Self::InputAge
             | Self::FramePacingLateness
@@ -448,6 +463,8 @@ mod tests {
                 (RuntimeStage::ActorAnimation, 3),
                 (RuntimeStage::UpdateGameplay, 2),
                 (RuntimeStage::RenderHandoff, 2),
+                (RuntimeStage::RenderHandoffWait, 1),
+                (RuntimeStage::RenderExtract, 1),
                 (RuntimeStage::ChunkExtraction, 1),
                 (RuntimeStage::InputPacingWait, 1),
                 (RuntimeStage::SurfacePreparation, 50),
@@ -466,6 +483,35 @@ mod tests {
         assert_eq!(unattributed(FrameLane::Diagnostic), None);
     }
 
+    /// Far terrain's CPU time is a named part of the update, apart from its GPU pass.
+    #[test]
+    fn far_terrain_is_attributed_within_the_main_update() {
+        let means = means(
+            &[
+                (RuntimeStage::MainFrame, 9),
+                (RuntimeStage::MainUpdate, 8),
+                (RuntimeStage::FarTerrain, 5),
+                (RuntimeStage::UpdateWorld, 3),
+                (RuntimeStage::GpuFarTerrain, 4),
+            ],
+            0,
+        );
+        assert!(NAMED_IN_UPDATE[RuntimeStage::FarTerrain as usize]);
+        assert!(RuntimeStage::FarTerrain.is_frame_work());
+        assert_eq!(
+            means
+                .rows(FrameLane::Main)
+                .iter()
+                .map(|row| (row.name, row.depth))
+                .collect::<Vec<_>>(),
+            [("main_update", 0), ("far_terrain", 1), ("update_world", 1)]
+        );
+        assert_eq!(
+            means.unattributed(FrameLane::Main),
+            Some(Duration::from_millis(1))
+        );
+    }
+
     /// The tail runs after the render frame, so it must not use up the frame's unnamed time.
     #[test]
     fn the_render_tail_extends_its_lane() {
@@ -474,6 +520,9 @@ mod tests {
                 (RuntimeStage::RenderFrame, 5),
                 (RuntimeStage::RenderSubmission, 3),
                 (RuntimeStage::RenderTail, 4),
+                (RuntimeStage::RenderSubmit, 2),
+                (RuntimeStage::RenderPresent, 1),
+                (RuntimeStage::RenderDevicePoll, 1),
             ],
             0,
         );
@@ -491,7 +540,13 @@ mod tests {
                 .iter()
                 .map(|row| (row.name, row.depth))
                 .collect::<Vec<_>>(),
-            [("render_tail", 0), ("render_submission", 0)]
+            [
+                ("render_tail", 0),
+                ("render_submit", 1),
+                ("render_present", 1),
+                ("render_device_poll", 1),
+                ("render_submission", 0),
+            ]
         );
     }
 

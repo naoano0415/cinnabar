@@ -9,10 +9,16 @@ mod container;
 mod core_link;
 mod docker;
 mod download;
+mod export;
+#[cfg(test)]
+mod export_tests;
+mod file_cache;
 mod import;
 mod junction;
 mod level_dat;
+mod local_terrain;
 mod manager;
+mod packs;
 mod ports;
 mod process;
 mod provision;
@@ -22,6 +28,7 @@ mod store;
 mod test_support;
 mod translated;
 mod translated_setup;
+mod unastar;
 mod unpack;
 mod world;
 
@@ -29,7 +36,9 @@ pub use android_setup::{android_server_needs_preparation, prepare_android_server
 pub use android_trust::refresh as refresh_android_server_trust;
 pub use core_link::{CoreLink, CoreRoute};
 pub use import::{WORLD_ARCHIVE_EXTENSION, is_world_archive};
+pub use local_terrain::LocalTerrain;
 pub use manager::{Host, Manager};
+pub use packs::MAX_PACK_ARCHIVE_BYTES;
 pub use world::WorldError;
 
 use std::{
@@ -49,6 +58,7 @@ const BEDROCK_TARGET_JSON: &str = include_str!("../../../../assets/bedrock-targe
 struct ServerPin {
     server_version: String,
     bds_container_image: String,
+    bds_linux_sha256: String,
 }
 
 fn server_pin() -> &'static ServerPin {
@@ -100,6 +110,7 @@ pub fn open(layout: &InstallLayout) -> Result<Manager, WorldError> {
     let mut bds = bds::BdsRunner::new(Arc::clone(&provisioner), pin.bds_container_image.clone());
     bds.translation = translation;
     parts.runner = Some(Arc::new(bds));
+    parts.unastar = Some(Arc::new(unastar::UnastarRunner::new(layout)));
     parts.setup = Some(Arc::clone(&provisioner));
     let manager = Manager::from_parts(parts);
     tracing::info!(

@@ -32,9 +32,10 @@ mod lifecycle;
 mod motion_ticks;
 mod movement_lerp;
 mod posture;
+mod terrain_wait;
 pub(in crate::movement) use posture::ClimberFlags;
 mod timeline;
-mod visual_correction;
+pub(in crate::movement) mod visual_correction;
 
 #[cfg(test)]
 mod fall_tests;
@@ -180,11 +181,19 @@ pub struct PhysicsMovementSample {
     pub horizontal_collision: bool,
     pub vertical_collision: bool,
     pub jump_repeated: bool,
-    /// Processed movement states this tick (VPA-011): what the simulator
+    /// Processed movement states this tick: what the simulator
     /// acted on, as opposed to which buttons are held. The outbound
     /// `PlayerAuthInput` processed flag families derive from this snapshot.
     pub processed: ProcessedMovementState,
     pub world_identity: WorldCollisionIdentity,
+}
+
+impl PhysicsMovementSample {
+    /// Vanilla's jumping state: jump is held, whether or not grounded, and flight does not own it.
+    #[must_use]
+    pub fn jumping_state(&self) -> bool {
+        self.jumping && self.processed.mode != sim::MovementMode::Flying
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -255,6 +264,7 @@ pub(in crate::movement) struct RiptideRequest {
 #[derive(Debug, Clone)]
 struct RetainedTicks {
     history: PredictionHistory,
+    retired: lifecycle::RetiredWorlds,
     last_world_identity: Option<WorldCollisionIdentity>,
     sample_history: VecDeque<PhysicsMovementSample>,
     controller_history: VecDeque<ControllerFrame>,
@@ -337,6 +347,8 @@ struct MoveEasing {
     network_height: Option<movement_lerp::NetworkHeight>,
     /// Completed interpolation aim awaiting publication to the view.
     eased_rotation: Option<[f32; 2]>,
+    /// The last eased aim published, which ticks start from until the view turns.
+    shown_aim: Option<movement_lerp::ShownAim>,
 }
 
 /// Locally predicted fixed-tick player state and render interpolation.
@@ -351,7 +363,7 @@ pub struct LocalPhysicsController {
     state: Option<PlayerState>,
     view: ViewOffsets,
     clock: FrameClock,
-    /// A snapped server teleport suppresses travel on the next completed tick.
+    /// A server teleport suppresses travel on the next completed tick that has terrain.
     skip_travel_pending: bool,
     jump: JumpState,
     input_edges: super::input_state::PendingInputEdges,
@@ -370,6 +382,9 @@ pub struct LocalPhysicsController {
     modes: ModeTracker,
     last_environment: sim::MovementEnvironment,
     dimension_waiting: bool,
+    /// What a tick without terrain sends for its controls: those of the last tick that read
+    /// them, or neutral ones after a hold or death.
+    held_controls: Option<terrain_wait::HeldControls>,
     pub(super) prediction_sync: super::prediction_sync::PredictionSyncCountdown,
     /// The steered boat's prediction.
     vehicle: super::vehicle::VehiclePrediction,
@@ -382,6 +397,7 @@ impl Default for LocalPhysicsController {
             retained: RetainedTicks {
                 history: PredictionHistory::new(LOCAL_PHYSICS_HISTORY_CAPACITY)
                     .expect("local physics history capacity is non-zero"),
+                retired: Default::default(),
                 last_world_identity: None,
                 sample_history: VecDeque::with_capacity(LOCAL_PHYSICS_HISTORY_CAPACITY),
                 controller_history: VecDeque::with_capacity(LOCAL_PHYSICS_HISTORY_CAPACITY),
@@ -435,12 +451,14 @@ impl Default for LocalPhysicsController {
                 movement_lerp: None,
                 network_height: None,
                 eased_rotation: None,
+                shown_aim: None,
             },
             riptide_pending: None,
             boosts: Default::default(),
             modes: ModeTracker::default(),
             last_environment: sim::MovementEnvironment::default(),
             dimension_waiting: false,
+            held_controls: None,
             prediction_sync: Default::default(),
             vehicle: Default::default(),
         }
@@ -537,15 +555,41 @@ impl LocalPhysicsController {
         (self.clock.accumulated_seconds / LOCAL_PHYSICS_TICK_SECONDS).clamp(0.0, 1.0) as f32
     }
 
-    /// The interpolated actor origin, independent of the camera's stance offset.
+    /// The interpolated actor origin, independent of the camera's stance offset. A steered
+    /// boat's correction offset carries its rider.
     #[must_use]
     pub fn render_feet_position(&self) -> Option<[f32; 3]> {
         let state = self.state.as_ref()?;
         let alpha = (self.clock.accumulated_seconds / LOCAL_PHYSICS_TICK_SECONDS).clamp(0.0, 1.0);
         let feet = self.view.previous_position
             + (state.position - self.view.previous_position) * alpha
-            + self.view.visual_correction.offset(alpha as f32);
+            + self.view.visual_correction.offset(alpha as f32)
+            + self.vehicle.visual_offset(alpha as f32);
         Some([feet.x as f32, feet.y as f32, feet.z as f32])
+    }
+
+    /// [`Self::render_eye_position`] before 32-bit rounding, for drawing only. Picks, packets and
+    /// ticks keep the rounded position, whose steps become visible far from the origin.
+    #[must_use]
+    pub fn exact_render_eye_position(&self) -> Option<[f64; 3]> {
+        let mut feet = self.exact_render_feet_position()?;
+        feet[1] += f64::from(self.view.eye_offset.height(self.tick_alpha()));
+        Some(feet)
+    }
+
+    /// [`Self::render_feet_position`] before 32-bit rounding, for drawing only.
+    #[must_use]
+    pub fn exact_render_feet_position(&self) -> Option<[f64; 3]> {
+        let (from, to) = (self.view.previous_position, self.state.as_ref()?.position);
+        let alpha = (self.clock.accumulated_seconds / LOCAL_PHYSICS_TICK_SECONDS).clamp(0.0, 1.0);
+        let correction = self.view.visual_correction.offset(alpha as f32)
+            + self.vehicle.visual_offset(alpha as f32);
+        // `sim::Vec3` arithmetic rounds each result to 32 bits, so this works on its components.
+        Some([
+            from.x + (to.x - from.x) * alpha + correction.x,
+            from.y + (to.y - from.y) * alpha + correction.y,
+            from.z + (to.z - from.z) * alpha + correction.z,
+        ])
     }
 
     #[must_use]
@@ -553,8 +597,8 @@ impl LocalPhysicsController {
         self.state.as_ref()
     }
 
-    /// The player's width and height: the size the server last gave it, or a standing
-    /// player's.
+    /// The player's width and height before the server's scale: the size the server last gave
+    /// it, or a standing player's.
     #[must_use]
     pub fn body_size(&self) -> [f32; 2] {
         self.prediction_sync_size()
@@ -598,10 +642,9 @@ impl LocalPhysicsController {
 
     /// The retained completed-tick sample for `tick`, for diagnostics.
     pub fn sample_at(&self, tick: u64) -> Option<&PhysicsMovementSample> {
-        self.retained
-            .sample_history
-            .iter()
-            .find(|sample| sample.tick == tick)
+        let samples = &self.retained.sample_history;
+        let index = sim::retained_tick_index(samples, tick, |sample| sample.tick)?;
+        samples.get(index)
     }
 
     #[must_use]

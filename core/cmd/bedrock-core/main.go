@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashimthearab/rust-mcbe/core/authcache"
@@ -26,6 +27,7 @@ import (
 	"github.com/hashimthearab/rust-mcbe/core/internal/locale"
 	"github.com/hashimthearab/rust-mcbe/core/internal/redact"
 	"github.com/hashimthearab/rust-mcbe/core/internal/socks5"
+	"github.com/hashimthearab/rust-mcbe/core/lanworlds"
 	"github.com/hashimthearab/rust-mcbe/core/launcher"
 	"github.com/hashimthearab/rust-mcbe/core/localworld"
 	"github.com/hashimthearab/rust-mcbe/core/packcache"
@@ -312,6 +314,8 @@ func runWithResourcePackCacheFactory(
 	}
 	var statusStore *control.Store
 	var controlServer *control.Server
+	lanWorlds := lanworlds.New(logger)
+	defer lanWorlds.Close()
 	packetDelay := new(proxy.PacketDelay)
 	if opts.controlStatus && opts.catalogFile == "" {
 		// Bound before authentication so a launcher can poll the device code.
@@ -326,6 +330,7 @@ func runWithResourcePackCacheFactory(
 	authentication := "offline"
 	var tokenSource oauth2.TokenSource
 	var account *authcache.Account
+	var signInAgain func() (*authcache.Account, error)
 	closeCredentials := context.CancelFunc(func() {})
 	if statusStore != nil {
 		statusStore.SetAuth(control.AuthV1{State: control.AuthOffline})
@@ -333,7 +338,7 @@ func runWithResourcePackCacheFactory(
 	if opts.authCache != "" {
 		authentication = "microsoft"
 		logger.Info("authentication starting", "mode", authentication)
-		authConfig := authcache.Config{Path: opts.authCache, Writer: stdout}
+		authConfig := authcache.Config{Path: opts.authCache, Writer: stdout, Logger: logger}
 		if statusStore != nil {
 			authConfig.Request = launcher.DeviceRequest(statusStore)
 		}
@@ -355,13 +360,24 @@ func runWithResourcePackCacheFactory(
 			tokenSource = account
 			defer func() { closeCredentials(); _ = account.Close() }()
 		}
+		if statusStore == nil {
+			signInAgain = func() (*authcache.Account, error) {
+				renewed, err := source(credentialCtx, authConfig)
+				if err != nil {
+					return nil, err
+				}
+				return authcache.NewAccount(credentialCtx, authcache.DerivedCachePath(opts.authCache), renewed, logger), nil
+			}
+		}
 		// Initialization follows shutdown; afterward credentials survive title cleanup.
 		cancelAuthentication()
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if statusStore != nil {
-			statusStore.SetAuth(control.AuthV1{State: control.AuthSignedIn})
+			// Names a cached account at once: profiles fail until services start, and a failed profile
+			// with an unnamed account leaves a local world without a host.
+			statusStore.SetAuth(control.AuthV1{State: control.AuthSignedIn, XUID: account.XUID(ctx)})
 		}
 	}
 	logger.Info("authentication ready", "mode", authentication)
@@ -378,17 +394,20 @@ func runWithResourcePackCacheFactory(
 		logger.Info("launcher catalog written", "path", opts.catalogFile)
 		return nil
 	}
+	var currentAccount atomic.Pointer[authcache.Account]
 	if account != nil {
-		// Sign-out or an account change closes the account, which ends the refresher.
-		refreshed := make(chan struct{})
+		currentAccount.Store(account)
+		signedInCtx, stopSignedIn := context.WithCancel(ctx)
+		signedInDone := make(chan struct{})
 		go func() {
-			defer close(refreshed)
-			keepAccountFresh(account, ctx)
+			defer close(signedInDone)
+			keepSignedIn(signedInCtx, &currentAccount, signInAgain, logger)
 		}()
 		defer func() {
+			stopSignedIn()
 			closeCredentials()
-			_ = account.Close()
-			<-refreshed
+			<-signedInDone
+			_ = currentAccount.Load().Close()
 		}()
 	}
 	var resourcePackCache minecraft.ResourcePackCache
@@ -472,10 +491,13 @@ func runWithResourcePackCacheFactory(
 			controlServer.SetCinnabarAPI(api)
 		}
 		controlServer.SetLogger(logger)
-		controlServer.SetServices(launcherControl{service})
+		controlServer.SetServices(launcherControl{Service: service, lan: lanWorlds})
 		sessionTarget = service.SessionTarget
 		if account != nil {
-			go service.PublishSignedIn(ctx)
+			go func() {
+				service.PublishSignedIn(ctx)
+				service.ReportEndedSignIn(ctx)
+			}()
 			service.Prefetch()
 		}
 		statusStore.SetLifecycle(control.LifecycleRunning)
@@ -513,6 +535,7 @@ func runWithResourcePackCacheFactory(
 		SocketDir:           opts.socketDir,
 		Upstream:            opts.upstream,
 		Account:             account,
+		CurrentAccount:      currentAccount.Load,
 		Logger:              logger,
 		UpstreamClientCache: opts.upstreamClientCache,
 		Transfers:           transfers,
@@ -542,6 +565,7 @@ func runWithResourcePackCacheFactory(
 		ServerTrust:                 serverTrust,
 		SessionTarget:               sessionTarget,
 		Device:                      &deviceProfile,
+		LAN:                         lanWorlds,
 	})
 	if controlServer != nil {
 		serveErr = errors.Join(serveErr, controlServer.Close())

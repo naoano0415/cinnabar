@@ -16,11 +16,30 @@ struct PreparedOwner {
 pub(super) struct SelectionCache {
     entries: BTreeMap<SelectionKey, (ObservedInputs, bool)>,
     weight: usize,
-    /// Answers every player shares, by conditions that read only the owner's type.
-    players: BTreeMap<u32, bool>,
+    /// Type predicates depend on the exact owner identifier, including custom namespaces.
+    types: BTreeMap<Arc<str>, BTreeMap<u32, bool>>,
+    type_count: usize,
 }
 
 impl SelectionCache {
+    /// Bound retained server identifiers independently of the observed-read journal.
+    fn insert_type(&mut self, owner: &Arc<str>, condition: u32, result: bool) {
+        if self.type_count == MAX_ANIMATED_ACTORS
+            && let Some(mut first) = self.types.first_entry()
+        {
+            first.get_mut().pop_first();
+            if first.get().is_empty() {
+                first.remove();
+            }
+            self.type_count -= 1;
+        }
+        self.types
+            .entry(Arc::clone(owner))
+            .or_default()
+            .insert(condition, result);
+        self.type_count += 1;
+    }
+
     /// Replaces an entry and evicts entries before retained reads exceed one world budget.
     fn insert(&mut self, key: SelectionKey, reads: ObservedInputs, result: bool) {
         if let Some((old, _)) = self.entries.remove(&key) {
@@ -124,8 +143,13 @@ impl AttachablesRuntime {
         if *operations_left == 0 {
             return Some(false);
         }
-        let player = matches!(owner.kind(), ActorKind::Player { .. });
-        if player && let Some(&result) = self.selections.players.get(&condition) {
+        let owner_type = query::owner_identifier(owner);
+        if let Some(&result) = self
+            .selections
+            .types
+            .get(owner_type)
+            .and_then(|answers| answers.get(&condition))
+        {
             *operations_left -= 1;
             return Some(result);
         }
@@ -141,11 +165,13 @@ impl AttachablesRuntime {
             anim_tick: rig.animation_variables.anim_tick(),
             anim_time: None,
             swell_amount: None,
+            frame: None,
             presentation_alpha: Some(prepared.frame_alpha),
             query_history: None,
             life_tick: rig.animation_variables.life_tick(),
             finished: (false, false),
             state_time: 0.0,
+            rest_pivots: None,
             bones: &[],
             bone_names: &[],
             camera_read: None,
@@ -183,7 +209,6 @@ impl AttachablesRuntime {
             actor_left: *operations_left,
             world_left: operations_left,
             work_left: MAX_RUNTIME_POSE_WORK_PER_ACTOR_TICK,
-            transitions_left: MAX_CONTROLLER_TRANSITIONS_PER_TICK,
             used: 0,
             stack: OperandStack(std::mem::take(&mut self.selection_stack)),
             static_draw: None,
@@ -199,10 +224,11 @@ impl AttachablesRuntime {
         reads.restore(&mut self.selection_variables);
         let matches = result.as_ref().is_ok_and(|value| value.truthy());
         if result.is_ok() {
-            if player && reads_only_owner_type(&self.assets, condition) {
-                self.selections.players.insert(condition, matches);
+            if reads_only_owner_type(&self.assets, condition) {
+                self.selections.insert_type(owner_type, condition, matches);
+            } else {
+                self.selections.insert(key, reads, matches);
             }
-            self.selections.insert(key, reads, matches);
         }
         Some(matches)
     }
@@ -230,7 +256,8 @@ impl AttachablesRuntime {
         rig.animation_variables
             .copy_to(&self.assets, &self.layout, &mut self.selection_variables);
         rig.animation_variables.sample_spear_to(
-            &self.layout.engine.spear,
+            &self.assets,
+            &self.layout,
             &mut self.selection_variables,
             owner,
             &tick_input,
@@ -248,7 +275,7 @@ impl AttachablesRuntime {
             &tick_input,
         );
         PreparedOwner {
-            input: tick::evaluation_input(tick_input, &context),
+            input: tick_input.evaluated_in(&context),
             context,
             frame_alpha,
         }
@@ -259,7 +286,11 @@ impl AttachablesRuntime {
 fn reads_only_owner_type(assets: &RuntimeEntityAssets, condition: u32) -> bool {
     static_draw::expression_ops(assets, condition as usize).is_some_and(|ops| {
         ops.iter().all(|op| match *op {
-            MolangOp::LoadQuery(symbol) => {
+            MolangOp::LoadQuery(symbol)
+            | MolangOp::CallQuery(assets::MolangCall {
+                symbol,
+                arguments: 0,
+            }) => {
                 assets
                     .molang_symbols()
                     .get(symbol as usize)
@@ -325,6 +356,18 @@ pub(super) fn owner_context(
     }
 }
 
+/// The attack channel follows the local physics fraction even when the arm uses render time.
+pub(super) fn attack_time(rig: &ActorRigSnapshot<'_>, input: AttachableAnimationInput<'_>) -> f32 {
+    rig.item_animation[0]
+        .interpolate(
+            rig.item_animation[1],
+            rig.java
+                .local_swing_alpha
+                .unwrap_or_else(|| sample_alpha(input)),
+        )
+        .attack_time
+}
+
 /// Samples the owner frame shared by predicates and attachable evaluation, including Java swing.
 pub(super) fn owner_frame(
     owner: &dyn AnimatedActor,
@@ -333,10 +376,6 @@ pub(super) fn owner_frame(
 ) -> ActorTickInput {
     let alpha = sample_alpha(input);
     let item = rig.item_animation[0].interpolate(rig.item_animation[1], alpha);
-    let swing = rig.item_animation[0].interpolate(
-        rig.item_animation[1],
-        rig.java.local_swing_alpha.unwrap_or(alpha),
-    );
     let offhand = rig.off_hand_animation[0].interpolate(rig.off_hand_animation[1], alpha);
     ActorTickInput {
         position: owner.position(),
@@ -346,7 +385,7 @@ pub(super) fn owner_frame(
         head_yaw: owner.head_yaw(),
         pitch: owner.pitch(),
         item_use_ticks: input.use_elapsed_ticks.unwrap_or(0),
-        attack_time: swing.attack_time,
+        attack_time: attack_time(rig, input),
         arm_height: item.arm_height,
         off_hand_arm_height: offhand.arm_height,
         ..rig.animation_variables.input().unwrap_or_default()
@@ -360,4 +399,21 @@ pub(super) fn sample_alpha(input: AttachableAnimationInput<'_>) -> f32 {
     } else {
         0.0
     }
+}
+
+#[test]
+fn owner_type_pressure_evicts_individual_answers_and_keeps_namespaces_distinct() {
+    let mut cache = SelectionCache::default();
+    let mob: Arc<str> = "z:mob".into();
+    cache.insert_type(&mob, 0, true);
+    cache.insert_type(&mob, 1, false);
+    for index in 0..2 * MAX_ANIMATED_ACTORS {
+        let other: Arc<str> = format!("a{index}:mob").into();
+        cache.insert_type(&other, 0, false);
+        assert!(!cache.types[&other][&0]);
+    }
+    assert!(cache.types[&mob][&0]);
+    assert!(!cache.types[&mob][&1]);
+    assert_eq!(cache.types.len() + 1, MAX_ANIMATED_ACTORS);
+    assert_eq!(cache.type_count, MAX_ANIMATED_ACTORS);
 }

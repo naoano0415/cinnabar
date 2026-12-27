@@ -6,7 +6,7 @@ use super::*;
 #[derive(SystemParam)]
 pub(super) struct ModObservation<'w, 's> {
     pointer: ResMut<'w, super::pointer::Pending>,
-    weather: Option<ResMut<'w, crate::environment::VisualWeatherOverride>>,
+    environment: Option<ResMut<'w, crate::environment::ModEnvironment>>,
     action_filter: Local<'s, semantic_input::action_filter::ActionFilterState>,
     action_scope: Local<'s, Option<(u64, i32)>>,
     packets: Option<Res<'w, packets::PacketMods>>,
@@ -21,15 +21,16 @@ pub(super) struct ModObservation<'w, 's> {
         With<client_presentation::camera::FlyCamera>,
     >,
     frame_rate: Local<'s, presentation_facts::FrameRate>,
+    snapshots: Local<'s, presentation_facts::Snapshots>,
     module_observer: Local<'s, module_observations::ModuleObserver>,
     terrain: Local<'s, terrain::TerrainSampling>,
     actor_style: Option<ResMut<'w, client_presentation::actor_publication::ActorPresentationStyle>>,
-    relayed: Option<Res<'w, packet_delay::RealPositionSnapshot>>,
     /// The damage shake that `read-damage-shake` reports.
     damage_shake: Option<Res<'w, client_presentation::camera::actor_effects::PresentedDamageShake>>,
     native_camera: Local<'s, native_camera::NativeCamera>,
     bindings: Local<'s, bindings::Bindings>,
     input_settings: Option<Res<'w, client_state::RuntimeSettings>>,
+    local_worlds: Option<Res<'w, client_shell::local_worlds::LocalWorlds>>,
     #[cfg(all(feature = "developer-control", not(target_arch = "wasm32")))]
     pointer_isolation: Option<ResMut<'w, crate::developer_control::cursor_isolation::Isolation>>,
 }
@@ -58,7 +59,7 @@ pub(super) fn drive_mod(
 ) {
     let ModObservation {
         mut pointer,
-        mut weather,
+        mut environment,
         mut action_filter,
         mut action_scope,
         packets,
@@ -67,14 +68,15 @@ pub(super) fn drive_mod(
         mut drawing,
         cameras,
         mut frame_rate,
+        mut snapshots,
         mut module_observer,
         mut terrain,
         mut actor_style,
-        relayed,
         damage_shake,
         mut native_camera,
         mut bindings,
         input_settings,
+        local_worlds,
         #[cfg(all(feature = "developer-control", not(target_arch = "wasm32")))]
         mut pointer_isolation,
     } = observation;
@@ -84,8 +86,8 @@ pub(super) fn drive_mod(
         interaction.block_mining = false;
         interaction.block_mining_target = None;
     }
-    if let Some(weather) = weather.as_deref_mut() {
-        weather.0 = None;
+    if let Some(environment) = environment.as_deref_mut() {
+        *environment = Default::default();
     }
     if let Some(policy) = item_use.as_deref_mut() {
         policy.pulse = false;
@@ -161,6 +163,7 @@ pub(super) fn drive_mod(
                     .and_then(|effects| effects.view_tilt)
                     .map(native_camera::view_tilt),
             );
+            camera.set_hand_motion(None);
             native_camera.apply(
                 camera,
                 gameplay.view.as_deref_mut(),
@@ -211,6 +214,7 @@ pub(super) fn drive_mod(
             camera.set_mod_perspective(None);
             camera.set_view_yaw_offset(None);
             camera.set_view_tilt(None);
+            camera.set_hand_motion(None);
             native_camera.apply(
                 camera,
                 gameplay.view.as_deref_mut(),
@@ -238,6 +242,9 @@ pub(super) fn drive_mod(
     for (owner, id) in taps {
         extension.hosts.queue_touch_press(owner, &id);
     }
+    if let Some(packets) = packets.as_ref() {
+        packets.link_guests(&mut extension);
+    }
     drawing_policy::bind(&mut extension.hosts, &gameplay);
     anchors::reconcile(&mut extension.hosts, &gameplay);
     // Reconcile screen departures before frame callbacks retry deferred edits.
@@ -257,6 +264,12 @@ pub(super) fn drive_mod(
     );
     for host in extension.hosts.iter_mut() {
         host.observe_container_screen(container, pointer_available);
+    }
+    let readers = presentation_facts::Readers::active(&extension.hosts);
+    if readers.player {
+        extension
+            .hosts
+            .set_invisible_effects(snapshots.invisible(&ui, &presentation));
     }
     client_shell::ui_resources::update(&mut presentation, |presentation| {
         screens::drive(
@@ -284,45 +297,23 @@ pub(super) fn drive_mod(
         .iter()
         .map(|metadata| metadata.registration.clone())
         .collect();
-    let player_state = gameplay.player_state(
-        (0..extension.hosts.host_count()).any(|index| {
-            let host = extension.hosts.host(index);
-            host.is_active() && host.grants().player_state
-        }),
-        &player_runtime,
-        &ui,
-    );
+    let player_state = gameplay.player_state(readers.player, &player_runtime, &ui);
     extension.hosts.set_food_catalog(ui.food_catalog());
     let world_observation = gameplay.world_observation(&ui);
-    let actor_reads = (0..extension.hosts.host_count()).any(|index| {
-        let host = extension.hosts.host(index);
-        host.is_active() && (host.grants().players || host.grants().entities)
-    });
-    let modules = module_observer.capture(
+    let (modules, block_pick) = module_observer.capture(
         &gameplay,
         &ui,
         world_observation.as_ref(),
         &player_runtime,
         Some(&interaction),
-        actor_reads,
+        readers.actors,
     );
-    let chat = if world_observation.is_some() {
-        presentation_facts::chat_snapshot(&ui)
-    } else {
-        Vec::new()
-    };
+    let (chat, sidebar) = snapshots.hud(
+        &ui,
+        &mut presentation,
+        readers.player && world_observation.is_some(),
+    );
     let fps = frame_rate.sample(std::time::Instant::now());
-    // Taking the snapshot writes only the sidebar projection's cache, which a build refreshes too.
-    let sidebar = world_observation
-        .as_ref()
-        .and_then(|_| presentation.bypass_change_detection().sidebar_snapshot(&ui))
-        .map(|(title, rows)| mod_host::SidebarSnapshot {
-            title,
-            rows: rows
-                .into_iter()
-                .map(|(label, score)| mod_host::SidebarRow { label, score })
-                .collect(),
-        });
     terrain.refresh(&mut extension.hosts, &gameplay, world_observation.as_ref());
     let (hud_viewport, hud_elements) = presentation.hud_elements();
     let label_metrics = presentation.label_metrics();
@@ -370,6 +361,11 @@ pub(super) fn drive_mod(
             }
         }
     }
+    local_terrain::offer(
+        &mut extension.hosts,
+        local_worlds.as_deref(),
+        gameplay.session.as_deref(),
+    );
     multi::run_frame_callbacks(
         &mut extension.hosts,
         multi::FrameInput {
@@ -381,16 +377,13 @@ pub(super) fn drive_mod(
             world_observation: world_observation.as_ref(),
             fps,
             modules: Some(&modules),
-            sidebar: sidebar.as_ref(),
-            chat: &chat,
+            sidebar,
+            chat,
             chat_events: &chat_events,
             gameplay_facts: gameplay.facts(
                 captured && !absorbed,
+                readers.terrain.then_some(block_pick),
                 cameras.single().ok().map(|(camera, _)| camera),
-                world_observation
-                    .as_ref()
-                    .and(relayed.as_deref())
-                    .and_then(|relayed| relayed.position),
                 world_observation
                     .as_ref()
                     .and(damage_shake.as_deref())
@@ -647,6 +640,7 @@ pub(super) fn drive_mod(
                 .or_else(|| native_effects.and_then(|effects| effects.view_tilt))
                 .map(native_camera::view_tilt),
         );
+        camera.set_hand_motion(merged.hand_motion.map(native_camera::hand_motion));
         native_camera.apply(
             &mut camera,
             gameplay.view.as_deref_mut(),
@@ -657,8 +651,9 @@ pub(super) fn drive_mod(
         );
     }
     time_override.0 = merged.time_override;
-    if let Some(weather) = weather.as_deref_mut() {
-        weather.0 = merged.weather_override;
+    if let Some(environment) = environment.as_deref_mut() {
+        environment.weather = merged.weather_override;
+        environment.fog = merged.fog_suppression;
     }
     *action_scope = world_observation
         .as_ref()
@@ -676,6 +671,7 @@ pub(super) fn drive_mod(
         label_changed
             | mod_ui.set_hud_surfaces(extension.hud_surfaces())
             | mod_ui.set_hidden_hud_elements(extension.hosts.hidden_hud_elements())
+            | mod_ui.set_gui_scale(extension.hosts.gui_scale())
     });
     let mod_presentation = extension.hosts.merged_presentation();
     if let Some(style) = actor_style.as_mut()

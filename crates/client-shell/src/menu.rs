@@ -27,6 +27,7 @@ mod join_requests;
 mod realm_leave;
 mod realm_membership;
 pub use join_requests::open_join_requests_from_key;
+mod lan_worlds;
 pub mod launcher_account;
 mod launcher_core;
 mod minecraft_import;
@@ -40,16 +41,19 @@ pub mod screen_focus;
 #[cfg(test)]
 mod server_input_tests;
 mod services;
+mod shader_catalog;
 mod shader_options;
 pub use services::sync_cinnabar_players;
 pub mod settings_options;
 mod settings_paths;
 pub mod settings_storage;
 pub mod settings_support;
+mod settings_transfer;
 mod settings_values;
 mod shader_pack_status;
 #[cfg(feature = "developer-control")]
 mod sign_in_fixture;
+mod touch_layout;
 pub mod video_settings;
 mod view;
 mod worlds_tab;
@@ -68,7 +72,8 @@ pub use input::{HOTKEY_OPTIONS, drive_menu_input, drive_window_ime};
 use launcher::menu::view::{CatalogFile, MenuFeeds};
 
 use launcher::menu::view::{
-    JoinKind, LocalWorldCard, MenuFriendCard, MenuRealmCard, MenuServerCard, SavedServer,
+    JoinKind, LocalWorldCard, MenuFriendCard, MenuLanCard, MenuRealmCard, MenuServerCard,
+    SavedServer,
 };
 
 pub use account::SignInStatus;
@@ -123,8 +128,10 @@ struct MenuCatalog {
     saves: ServerWriter,
     featured: MenuList<MenuServerCard>,
     ping_targets: account_control::PingTargets,
+    avatars: catalog_art::SavedAvatars,
     realms: MenuList<MenuRealmCard>,
     friends: MenuList<MenuFriendCard>,
+    lan_worlds: MenuList<MenuLanCard>,
     catalog_message: Option<String>,
     catalog_started: bool,
     catalog: launcher_host::catalog::Catalog,
@@ -161,6 +168,7 @@ struct MenuPreferences {
     settings_options: std::sync::Arc<launcher::menu::settings_options::SettingsOptions>,
     storage: std::sync::Arc<launcher::menu::settings_storage::StorageView>,
     storage_reader: Option<launcher_host::settings_storage::StorageReader>,
+    transfer: settings_transfer::SettingsTransfer,
     settings_dirty: bool,
     settings_writer: Option<launcher::menu::settings_options::persistence::writer::Writer>,
     /// Worker startup failures wait until this deadline before another attempt.
@@ -170,6 +178,7 @@ struct MenuPreferences {
     session_overrides: Vec<launcher::menu::settings_options::OptionPreference>,
     /// A developer controller is driving: hotkey toggles stay in memory.
     transient_toggles: bool,
+    touch_layout: touch_layout::TouchLayoutMenu,
     language_choices: std::sync::Arc<[(String, String)]>,
     language_pending: bool,
     language_asset_path: PathBuf,
@@ -292,6 +301,7 @@ impl MenuRuntime {
 
     pub fn set_visible(&mut self, visible: bool) {
         if !visible {
+            self.clear_shader_preview();
             self.apply_global_resources_on_leave();
         }
         self.nav.visible = visible;
@@ -455,7 +465,7 @@ impl MenuRuntime {
         if self.skin_editor_blocks(action) || self.presentation_blocks(action) {
             return;
         }
-        if self.external_action(action) {
+        if self.external_action(action) || self.lan_action(action) {
             return;
         }
         if self.account_change_pending()
@@ -466,7 +476,6 @@ impl MenuRuntime {
                     | MenuAction::PlayRealm(_)
                     | MenuAction::PlayFriend(_)
                     | MenuAction::PlayLocalWorld(_)
-                    | MenuAction::OpenLiveEvent
                     | MenuAction::LocalWorld(_)
             )
         {
@@ -553,11 +562,6 @@ impl MenuRuntime {
             MenuAction::SelectServerTab(tab) => {
                 self.nav.server_tab = tab;
                 self.nav.focused = 0;
-            }
-            MenuAction::RefreshCatalog => {
-                self.stop_catalog();
-                self.catalog.catalog_started = false;
-                self.catalog.catalog_message = None;
             }
             MenuAction::StartSignIn => self.start_sign_in(),
             MenuAction::OpenSignInLink => self.update_sign_in_browser(true),
@@ -657,6 +661,7 @@ impl MenuRuntime {
                 }
                 self.nav.dialog = None;
             }
+            MenuAction::PlayLan(_) => {} // `lan_action` joins it before this match.
             MenuAction::PlayFriend(index) => {
                 if let Some(friend) = self.catalog.friends.get(index) {
                     if friend.xuid.is_empty() {
@@ -691,6 +696,7 @@ impl MenuRuntime {
             MenuAction::SelectRenderer(choice) => self.select_renderer(choice),
             MenuAction::ReloadShaders => self.activate_shader_reload(),
             MenuAction::ImportShaderPacks => self.request_shader_pack_import(),
+            MenuAction::ShaderCatalog(action) => self.activate_shader_catalog(action),
             MenuAction::RemoveShaderPackDialog(index, revision) => {
                 self.remove_shader_pack_dialog(index, revision)
             }
@@ -698,12 +704,6 @@ impl MenuRuntime {
                 self.confirm_remove_shader_pack(index, revision)
             }
             MenuAction::SettingsShaders => self.activate_shaders_tab(),
-            MenuAction::ToggleRenderMode => {
-                if render_model::ENHANCED_RENDERING_ENABLED {
-                    self.renderer.render_mode = self.renderer.render_mode.toggled();
-                    self.renderer.render_mode_request = Some(self.renderer.render_mode);
-                }
-            }
             // The game menu opened from the death screen returns to it.
             MenuAction::PauseResume if self.death.death_shown => {
                 self.nav.navigation_focus = navigation::NavigationFocus::default();
@@ -731,6 +731,7 @@ impl MenuRuntime {
             }
             MenuAction::SettingsStorage(action) => self.activate_storage(action),
             MenuAction::SettingsSupport(action) => self.activate_support(action),
+            MenuAction::SettingsTransfer(action) => self.activate_settings_transfer(action),
             MenuAction::SettingsSection(section) => self.activate_settings_section(section),
             MenuAction::SettingsSearchSection(section) => {
                 self.focus_pointer(MenuAction::SettingsSection(section));
@@ -764,6 +765,7 @@ impl MenuRuntime {
             | MenuAction::SettingsProxyPassword
             | MenuAction::SettingsResetChat
             | MenuAction::SettingsAdvancedGraphics
+            | MenuAction::TouchLayout(_)
             | MenuAction::EditTouchControls) => self.activate_settings(action),
             MenuAction::Respawn => {
                 if self.death_controls_ready() {
@@ -780,8 +782,6 @@ impl MenuRuntime {
                         .apply_server_list(action);
             }
             MenuAction::SelectRealm(index) => self.catalog.feeds.selected_realm = Some(index),
-            MenuAction::ToggleReadMore(section) => self.catalog.feeds.toggle_read_more(section),
-            MenuAction::OpenLiveEvent => self.open_live_event(),
             MenuAction::GlobalResources(action) => {
                 self.content.global_resource_actions.push(action)
             }
@@ -827,29 +827,32 @@ impl MenuRuntime {
         }
     }
 
-    /// Joins the live event's venue, or opens the Servers tab when it routes there.
-    fn open_live_event(&mut self) {
-        let Some(event) = self.catalog.feeds.home.live_event.clone() else {
-            return;
-        };
-        if event.route_to_servers || event.address.is_empty() {
-            self.enter(MenuScreen::Servers);
-        } else {
-            self.request_connect(event.address);
-        }
+    /// Queues a destination chosen by the player.
+    pub fn request_connect(&mut self, address: String) {
+        self.request_connect_with_trust(address, false);
     }
 
-    /// Queues a join to `address` for the session controller.
-    pub fn request_connect(&mut self, address: String) {
+    /// Keeps the server's trust requirement across invites and retries.
+    pub(crate) fn request_connect_with_trust(
+        &mut self,
+        address: String,
+        requires_server_trust: bool,
+    ) {
+        let mut intent = JoinIntent {
+            address,
+            auth_cache: None,
+            requires_server_trust,
+            local_world: false,
+        };
         if self.external.is_some() {
-            self.request_external_connect(address);
+            self.request_external_connect(intent);
             return;
         }
         if self.account_change_pending() {
             self.message = Some("Please wait for the account change to finish.".into());
             return;
         }
-        if address.trim().is_empty() {
+        if intent.address.trim().is_empty() {
             self.message = Some("That server has no address.".to_owned());
             return;
         }
@@ -857,14 +860,10 @@ impl MenuRuntime {
         self.remember_session_origin();
         self.stop_catalog();
         self.hold_join_for_sign_in();
-        let auth_cache = self.launcher_auth_cache();
-        self.remember_retry_target(&address, auth_cache.as_deref(), false);
+        intent.auth_cache = self.launcher_auth_cache();
+        self.remember_retry_target(&intent);
         self.play.local_world_joined = false;
-        self.play.intents.join = Some(JoinIntent {
-            address,
-            auth_cache,
-            local_world: false,
-        });
+        self.play.intents.join = Some(intent);
         self.play.disconnect_message = None;
         self.show_connecting();
     }
@@ -872,10 +871,10 @@ impl MenuRuntime {
     /// Supplies one authorized test join's private cache without changing the selected account.
     #[cfg(feature = "developer-control")]
     pub fn use_auth_cache_for_pending_join(&mut self, auth_cache: PathBuf) {
-        if let Some(join) = self.play.intents.join.as_mut() {
-            join.auth_cache = Some(auth_cache.clone());
-            let address = join.address.clone();
-            self.remember_retry_target(&address, Some(&auth_cache), false);
+        if let Some(mut join) = self.play.intents.join.take() {
+            join.auth_cache = Some(auth_cache);
+            self.remember_retry_target(&join);
+            self.play.intents.join = Some(join);
         }
     }
 }

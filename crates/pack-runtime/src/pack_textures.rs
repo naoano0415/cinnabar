@@ -164,7 +164,7 @@ fn decode_image_file(
     allow_strip: bool,
 ) -> Option<ResolvedPackTexture> {
     texture_image_paths(path).into_iter().find_map(|path| {
-        let (index, bytes) = view.read_capped_with_layer(&path, MAX_TEXTURE_SOURCE_BYTES as u64)?;
+        let (index, bytes) = view.read_shared_with_layer(&path, MAX_TEXTURE_SOURCE_BYTES as u64)?;
         Some(ResolvedPackTexture {
             texture: decode_image_with_policy(
                 &bytes,
@@ -338,17 +338,6 @@ fn image_identity(layer: usize, path: &str) -> String {
 /// Parses pack JSON with comments, trailing commas and legacy text encoding.
 pub fn parse_pack_json(bytes: &[u8]) -> Option<Value> {
     parse_jsonc(bytes).ok()
-}
-
-/// Decodes bounded pack image bytes by content for a caller that already resolved the file,
-/// only when their dimensions and allocation fit the established limits.
-pub(crate) fn decode_image(bytes: &[u8]) -> Option<DecodedTexture> {
-    decode_image_with_policy(
-        bytes,
-        detect_image_format(bytes),
-        TexturePolicy::for_device(LEGACY_TEXTURE_SIDE),
-        false,
-    )
 }
 
 /// Rejects source area and decoder allocations before retaining the decoded RGBA8 pixels.

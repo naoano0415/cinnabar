@@ -23,12 +23,10 @@ impl ActorStore {
         let Ok(dimension) = u8::try_from(self.dimension) else {
             return;
         };
-        for actor in self.actors.values_mut() {
-            if actor.entity_fact.native_class
-                != assets::facts::entity::NativeEntityClass::AreaEffectCloud
-            {
+        for runtime in &self.effect_members.clouds {
+            let Some(actor) = self.actors.get_mut(runtime) else {
                 continue;
-            }
+            };
             if actor.status.cloud_particles_expired {
                 continue;
             }
@@ -65,11 +63,10 @@ impl ActorStore {
                     Some(ActorMetadataValue::Int(color)) => *color as u32,
                     _ => 0,
                 };
-                let [alpha, red, green, blue] = color
-                    .to_be_bytes()
-                    .map(|byte| f32::from(byte) / f32::from(u8::MAX));
+                let [alpha, red, green, blue] = color.to_be_bytes();
                 format!(
-                    ",\"variable.color.r\":{red},\"variable.color.g\":{green},\"variable.color.b\":{blue},\"variable.color.a\":{alpha}"
+                    ",{}",
+                    super::dragon_particles::color_members([red, green, blue, alpha])
                 )
             };
             let variables = format!(
@@ -80,7 +77,7 @@ impl ActorStore {
                 self.latest_sequence,
                 self.dimension,
                 SpawnParticleEffectEvent {
-                    dimension,
+                    dimension: dimension.into(),
                     actor_unique_id: None,
                     position: actor.position,
                     effect: if dragon_breath {

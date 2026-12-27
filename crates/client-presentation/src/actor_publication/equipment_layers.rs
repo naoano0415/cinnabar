@@ -3,6 +3,7 @@
 use super::*;
 use crate::presentation::actors::ActorPresentationBatch;
 use crate::presentation::equipment::{JavaGrip, RemoteEquipment};
+use actor_animation::AnimatedActor;
 
 /// Adds held and worn layers using the local actor identity and inventory facts.
 /// Cape artwork is applied afterward and may replace a worn wing texture.
@@ -33,9 +34,12 @@ pub(super) fn attach(
             } else {
                 remote_equipment.resolve(stream, runtime_id)
             };
+            if input.is_empty() {
+                return &mut [];
+            }
             let owner = stream.authority().actor(runtime_id);
             // Occlusion may have measured this actor in a grip its pose did not take.
-            input.java = java::posed(poses.java_posed, runtime_id).map(|_| JavaGrip {
+            input.java = poses.java_posed.get(&runtime_id).map(|_| JavaGrip {
                 blocking: owner.is_some_and(|actor| actor.is_using_item()),
             });
             let local_rig = local_coverage && runtime_id == poses.local_runtime_id;
@@ -50,12 +54,19 @@ pub(super) fn attach(
                     .as_ref()
                     .is_some_and(|frame| frame.may_replace_body_geometry(runtime_id));
             let emote = poses.emote(runtime_id);
-            let styled_by_frame = runtime_skin.is_some() && emote.is_none() && !local_rig;
             // One lookup serves both the roots and the style below.
             let frame_layers = render_frame
                 .as_mut()
-                .filter(|_| follows_frame || styled_by_frame)
-                .and_then(|frame| frame.layers_with_skin(runtime_id));
+                .filter(|frame| {
+                    !local_rig && poses.reads_equipment_layers(frame, runtime_id, runtime_skin)
+                })
+                .and_then(|frame| {
+                    if input.java.is_some() && runtime_skin == Some(true) {
+                        frame.java_layers(runtime_id)
+                    } else {
+                        frame.layers_with_skin(runtime_id)
+                    }
+                });
             let animation = owner.zip(stream.authority().actor_rig(runtime_id).map(|rig| {
                 let mut rig = if local_rig {
                     rig
@@ -84,9 +95,17 @@ pub(super) fn attach(
             } else {
                 frame_layers.as_deref().map(|layers| &*layers.render)
             };
+            // Vanilla tints a burning body without its worn equipment.
+            let burning = owner.is_some_and(|actor| !actor.shows_damage() && actor.shows_fire());
             let style = runtime_skin
                 .zip(style_layers)
-                .map(|(runtime_skin, layers)| style_of(body, runtime_skin, layers))
+                .map(|(runtime_skin, layers)| {
+                    let mut style = style_of(body, runtime_skin, layers);
+                    if burning {
+                        style.overlay_rgba8 = body.overlay_rgba8;
+                    }
+                    style
+                })
                 .filter(|style| {
                     (style.overlay_rgba8, style.light) != (body.overlay_rgba8, body.light)
                 });

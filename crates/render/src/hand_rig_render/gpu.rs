@@ -12,8 +12,7 @@ use bevy::prelude::Entity;
 use pose::PoseStreams;
 pub(super) use pose::upload_pose;
 
-const PIPELINE_SAMPLE_VARIANTS: usize = 4;
-const PIPELINE_VARIANTS: usize = PIPELINE_SAMPLE_VARIANTS * 2 * 2;
+const PIPELINE_VARIANTS: usize = crate::scene_target::HAND_VARIANTS * 2;
 
 pub(super) struct HandRigDepth {
     pub(super) _texture: Texture,
@@ -44,9 +43,10 @@ impl HandRigAtlas {
         atlas: &HandItemAtlas,
         format: TextureFormat,
         raw_views: ArtworkRawViews,
-    ) -> Self {
+    ) -> Option<Self> {
         let size = atlas_size(atlas);
-        let texture = device.create_texture_with_data(
+        let (texture, view) = crate::gpu_allocation::texture_with_data(
+            device,
             queue,
             &TextureDescriptor {
                 label: Some("first-person item atlas"),
@@ -60,7 +60,8 @@ impl HandRigAtlas {
                 dimension: TextureDimension::D2,
                 format,
                 usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: if format.is_srgb() {
+                texture_binding_view_dimension: None,
+                view_formats: if format.has_srgb_suffix() {
                     raw_views.view_formats()
                 } else {
                     &[]
@@ -68,19 +69,19 @@ impl HandRigAtlas {
             },
             TextureDataOrder::LayerMajor,
             &atlas.rgba8.joined(),
-        );
-        let view = texture.create_view(&TextureViewDescriptor {
-            label: Some("first-person item atlas layers"),
-            dimension: Some(TextureViewDimension::D2Array),
-            ..default()
-        });
-        Self {
+            &TextureViewDescriptor {
+                label: Some("first-person item atlas layers"),
+                dimension: Some(TextureViewDimension::D2Array),
+                ..default()
+            },
+        )?;
+        Some(Self {
             _texture: texture,
             view,
             pixels: atlas.rgba8.clone(),
             size,
             raw_views,
-        }
+        })
     }
 
     /// Whether this texture shows `atlas` as a new upload would. Shared pixels match by storage;
@@ -160,9 +161,6 @@ pub(super) struct HandRigGpu {
     pub(super) depth: Option<HandRigDepth>,
     failed_depth: crate::gpu_allocation::FailedRequests<([u32; 2], u32)>,
     pub(super) bind_group: Option<BindGroup>,
-    pub(super) pipeline: Option<CachedRenderPipelineId>,
-    /// The depth erase matching `pipeline`, on adapters `erase::admitted` accepts.
-    pub(super) erase_pipeline: Option<CachedRenderPipelineId>,
     erase_admitted: bool,
     erase_variants: [Option<CachedRenderPipelineId>; PIPELINE_VARIANTS],
     pub(super) pipeline_variants: [Option<CachedRenderPipelineId>; PIPELINE_VARIANTS],
@@ -239,8 +237,6 @@ pub(super) fn init_gpu(
         depth: None,
         failed_depth: default(),
         bind_group: None,
-        pipeline: None,
-        erase_pipeline: None,
         erase_admitted: adapter.is_some_and(|adapter| super::erase::admitted(adapter.backend)),
         erase_variants: [None; PIPELINE_VARIANTS],
         pipeline_variants: [None; PIPELINE_VARIANTS],
@@ -272,14 +268,10 @@ pub(super) fn prepare(
         deactivate(&mut gpu);
         return;
     }
-    let Some(frame) = scene.frame() else {
-        deactivate(&mut gpu);
-        return;
-    };
     // The near-camera pass targets the widest 3d view (the main camera).
-    let Some((viewport, samples, hdr)) = views
+    let Some((viewport, samples, format)) = views
         .iter()
-        .map(|(view, camera, msaa)| (view.viewport, msaa.samples(), camera.hdr))
+        .map(|(view, _, msaa)| (view.viewport, msaa.samples(), view.target_format))
         .filter(|(viewport, _, _)| viewport.z != 0 && viewport.w != 0)
         .max_by_key(|(viewport, _, _)| u64::from(viewport.z) * u64::from(viewport.w))
     else {
@@ -287,6 +279,13 @@ pub(super) fn prepare(
         return;
     };
     let size = [viewport.z, viewport.w];
+    if scene.is_active() {
+        ensure_depth(&mut gpu, &uploads.device, size, samples);
+    }
+    let Some(frame) = scene.frame() else {
+        deactivate(&mut gpu);
+        return;
+    };
     if !upload_geometry(&mut gpu, &uploads.device, &uploads.queue, frame) {
         deactivate(&mut gpu);
         return;
@@ -296,10 +295,14 @@ pub(super) fn prepare(
         deactivate(&mut gpu);
         return;
     }
-    upload_skin(&mut gpu, &uploads.device, &uploads.queue, frame);
-    upload_atlas(&mut gpu, &uploads.device, &uploads.queue, frame);
-    upload_glint(&mut gpu, &uploads.device, &uploads.queue, frame);
-    ensure_depth(&mut gpu, &uploads.device, size, samples);
+    if !upload_skin(&mut gpu, &uploads.device, &uploads.queue, frame)
+        || !upload_atlas(&mut gpu, &uploads.device, &uploads.queue, frame)
+        || !upload_glint(&mut gpu, &uploads.device, &uploads.queue, frame)
+    {
+        gpu.idle_atlases.clear();
+        deactivate(&mut gpu);
+        return;
+    }
     let aspect = viewport.z as f32 / viewport.w as f32;
     let projection = glam::camera::rh::proj::directx::perspective_infinite_reverse(
         frame.fov_radians,
@@ -309,20 +312,28 @@ pub(super) fn prepare(
     upload_uniforms(&mut gpu, &uploads, projection, frame.light);
     build_bind_group(&mut gpu, &uploads.device, &cache);
     let gpu = &mut *gpu;
-    let layout = gpu.layout.clone();
-    let encoded = bindings::hand_uses_encoded_color(&frame.light, hdr);
-    gpu.pipeline = memoized_pipeline(&mut gpu.pipeline_variants, samples, hdr, encoded, || {
-        cache.queue_render_pipeline(specialized_pipeline(layout.clone(), samples, hdr, encoded))
-    });
-    gpu.erase_pipeline = if gpu.erase_admitted {
-        memoized_pipeline(&mut gpu.erase_variants, samples, hdr, encoded, || {
-            let draw = specialized_pipeline(layout.clone(), samples, hdr, encoded);
-            cache.queue_render_pipeline(super::erase::erase_pipeline(draw))
-        })
-    } else {
-        None
+    let encoded = bindings::hand_uses_encoded_color(&frame.light, !format.has_srgb_suffix());
+    let pipelines = |gpu: &mut HandRigGpu, encoded| {
+        let layout = &gpu.layout;
+        let draw = || specialized_pipeline(layout.clone(), samples, format, encoded);
+        let pipeline =
+            memoized_pipeline(&mut gpu.pipeline_variants, samples, format, encoded, || {
+                cache.queue_render_pipeline(draw())
+            });
+        let erase = if gpu.erase_admitted {
+            memoized_pipeline(&mut gpu.erase_variants, samples, format, encoded, || {
+                cache.queue_render_pipeline(super::erase::erase_pipeline(draw()))
+            })
+        } else {
+            None
+        };
+        (pipeline, erase)
     };
-    if gpu.bind_group.is_none() || gpu.pipeline.is_none() {
+    let (pipeline, _) = pipelines(gpu, encoded);
+    if encoded && samples == 2 && super::node::opaque(&frame.rig.instances) {
+        let _ = pipelines(gpu, false);
+    }
+    if gpu.bind_group.is_none() || pipeline.is_none() {
         gpu.maximum_vertex_count = 0;
     }
 }
@@ -407,22 +418,24 @@ pub(super) fn upload_geometry(
 }
 
 /// Reuses the skin texture until its artwork changes.
+#[must_use]
 pub(super) fn upload_skin(
     gpu: &mut HandRigGpu,
     device: &RenderDevice,
     queue: &RenderQueue,
     frame: &HandRigFrame,
-) {
+) -> bool {
     let format = bindings::hand_artwork_format(&frame.light);
     if gpu.skin.as_ref().is_some_and(|skin| {
         skin.pixels == frame.skin
             && skin.raw_views == gpu.raw_views
             && skin._texture.format() == format
     }) {
-        return;
+        return true;
     }
     let side = render_model::actor_skin_side(&frame.skin).expect("admitted hand skin") as u32;
-    let texture = device.create_texture_with_data(
+    let Some((texture, view)) = crate::gpu_allocation::texture_with_data(
+        device,
         queue,
         &TextureDescriptor {
             label: Some("first-person rig skin"),
@@ -436,7 +449,8 @@ pub(super) fn upload_skin(
             dimension: TextureDimension::D2,
             format,
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            view_formats: if format.is_srgb() {
+            texture_binding_view_dimension: None,
+            view_formats: if format.has_srgb_suffix() {
                 gpu.raw_views.view_formats()
             } else {
                 &[]
@@ -444,12 +458,14 @@ pub(super) fn upload_skin(
         },
         TextureDataOrder::LayerMajor,
         &frame.skin,
-    );
-    let view = texture.create_view(&TextureViewDescriptor {
-        label: Some("first-person rig skin layer"),
-        dimension: Some(TextureViewDimension::D2Array),
-        ..default()
-    });
+        &TextureViewDescriptor {
+            label: Some("first-person rig skin layer"),
+            dimension: Some(TextureViewDimension::D2Array),
+            ..default()
+        },
+    ) else {
+        return false;
+    };
     gpu.skin = Some(HandRigSkin {
         _texture: texture,
         view,
@@ -457,15 +473,17 @@ pub(super) fn upload_skin(
         raw_views: gpu.raw_views,
     });
     gpu.bind_group = None;
+    true
 }
 
 /// Binds each hand's atlas, uploading only artwork neither bound nor recently held.
+#[must_use]
 pub(super) fn upload_atlas(
     gpu: &mut HandRigGpu,
     device: &RenderDevice,
     queue: &RenderQueue,
     frame: &HandRigFrame,
-) {
+) -> bool {
     let raw_views = gpu.raw_views;
     let format = bindings::hand_artwork_format(&frame.light);
     let limits = device.limits();
@@ -487,13 +505,21 @@ pub(super) fn upload_atlas(
         if unchanged {
             continue;
         }
-        let next = atlas.map(|atlas| {
-            gpu.idle_atlases
+        let next = if let Some(atlas) = atlas {
+            let cached = gpu
+                .idle_atlases
                 .iter()
                 .position(|idle| idle.holds(atlas, format, raw_views))
-                .map(|index| gpu.idle_atlases.remove(index))
-                .unwrap_or_else(|| HandRigAtlas::upload(device, queue, atlas, format, raw_views))
-        });
+                .map(|index| gpu.idle_atlases.remove(index));
+            let Some(next) =
+                cached.or_else(|| HandRigAtlas::upload(device, queue, atlas, format, raw_views))
+            else {
+                return false;
+            };
+            Some(next)
+        } else {
+            None
+        };
         gpu.idle_atlases.extend(std::mem::replace(slot, next));
         gpu.bind_group = None;
     }
@@ -501,16 +527,18 @@ pub(super) fn upload_atlas(
     while gpu.idle_atlases.len() > MAX_IDLE_ATLASES || bytes > MAX_IDLE_ATLAS_BYTES {
         bytes -= gpu.idle_atlases.remove(0).pixels.len();
     }
+    true
 }
 
 /// Uploads the frame's held-item glint, or a transparent texel without one, keeping the texture
 /// while its dimensions and pixels are unchanged.
+#[must_use]
 pub(super) fn upload_glint(
     gpu: &mut HandRigGpu,
     device: &RenderDevice,
     queue: &RenderQueue,
     frame: &HandRigFrame,
-) {
+) -> bool {
     let raster = frame.item_glint.as_ref();
     let size = raster.map_or([1, 1], |raster| {
         [u32::from(raster.width), u32::from(raster.height)]
@@ -525,7 +553,7 @@ pub(super) fn upload_glint(
             _ => false,
         }
     {
-        return;
+        return true;
     }
     let fitted = raster.map(|raster| raster.fit_within(device.limits().max_texture_dimension_2d));
     let (width, height, data): (u32, u32, &[u8]) = match fitted.as_deref() {
@@ -536,7 +564,8 @@ pub(super) fn upload_glint(
         ),
         None => (1, 1, &[0; 4]),
     };
-    let texture = device.create_texture_with_data(
+    let Some((texture, view)) = crate::gpu_allocation::texture_with_data(
+        device,
         queue,
         &TextureDescriptor {
             label: Some("first-person item glint"),
@@ -550,12 +579,15 @@ pub(super) fn upload_glint(
             dimension: TextureDimension::D2,
             format: TextureFormat::Rgba8UnormSrgb,
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: gpu.raw_views.view_formats(),
         },
         TextureDataOrder::LayerMajor,
         data,
-    );
-    let view = texture.create_view(&TextureViewDescriptor::default());
+        &TextureViewDescriptor::default(),
+    ) else {
+        return false;
+    };
     gpu.glint = Some(HandRigGlint {
         _texture: texture,
         view,
@@ -564,6 +596,7 @@ pub(super) fn upload_glint(
         raw_views: gpu.raw_views,
     });
     gpu.bind_group = None;
+    true
 }
 
 /// Matches the private hand depth attachment to the scene extent and sample count.
@@ -600,6 +633,7 @@ pub(super) fn ensure_depth(
                     dimension: TextureDimension::D2,
                     format: CORE_3D_DEPTH_FORMAT,
                     usage: TextureUsages::RENDER_ATTACHMENT,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 })
             })
@@ -699,28 +733,45 @@ pub(super) fn build_bind_group(gpu: &mut HandRigGpu, device: &RenderDevice, cach
 pub(super) fn memoized_pipeline<T: Copy>(
     entries: &mut [Option<T>; PIPELINE_VARIANTS],
     samples: u32,
-    hdr: bool,
+    format: TextureFormat,
     encoded: bool,
     create: impl FnOnce() -> T,
 ) -> Option<T> {
-    let sample = match samples {
-        1 => 0,
-        2 => 1,
-        4 => 2,
-        8 => 3,
-        _ => return None,
-    };
-    let entry = &mut entries[sample
-        + usize::from(hdr) * PIPELINE_SAMPLE_VARIANTS
-        + usize::from(encoded) * PIPELINE_SAMPLE_VARIANTS * 2];
-    Some(*entry.get_or_insert_with(create))
+    let slot = pipeline_slot(samples, format, encoded)?;
+    Some(*entries[slot].get_or_insert_with(create))
+}
+
+/// Draw and erase pipelines use the same variant index.
+fn pipeline_slot(samples: u32, format: TextureFormat, encoded: bool) -> Option<usize> {
+    Some(
+        crate::scene_target::hand_slot(samples, format)?
+            + usize::from(encoded) * crate::scene_target::HAND_VARIANTS,
+    )
+}
+
+impl HandRigGpu {
+    /// Draw and optional erase for the exact attachment used by this view.
+    pub(super) fn pair(
+        &self,
+        samples: u32,
+        format: TextureFormat,
+        encoded: bool,
+    ) -> (
+        Option<CachedRenderPipelineId>,
+        Option<CachedRenderPipelineId>,
+    ) {
+        let Some(slot) = pipeline_slot(samples, format, encoded) else {
+            return (None, None);
+        };
+        (self.pipeline_variants[slot], self.erase_variants[slot])
+    }
 }
 
 /// Matches rig drawing to the camera colour format and sample count.
 pub(super) fn specialized_pipeline(
     layout: BindGroupLayoutDescriptor,
     samples: u32,
-    hdr: bool,
+    format: TextureFormat,
     encoded: bool,
 ) -> RenderPipelineDescriptor {
     let mut descriptor = pipeline_descriptor(layout);
@@ -728,11 +779,7 @@ pub(super) fn specialized_pipeline(
     descriptor.fragment.as_mut().unwrap().targets[0]
         .as_mut()
         .unwrap()
-        .format = if hdr {
-        render_scene::SCENE_HDR_FORMAT
-    } else {
-        render_scene::SCENE_COLOR_FORMAT
-    };
+        .format = format;
     if encoded {
         let fragment = descriptor.fragment.as_mut().unwrap();
         let target = fragment.targets[0].as_mut().unwrap();
@@ -916,18 +963,18 @@ impl crate::pipeline_warmup::PrewarmPipelines for HandRigGpu {
         let samples = view.msaa.samples();
         for encoded in [false, true]
             .into_iter()
-            .filter(|encoded| !encoded || !view.hdr)
+            .filter(|encoded| !encoded || view.format.has_srgb_suffix())
         {
             let id = memoized_pipeline(
                 &mut self.pipeline_variants,
                 samples,
-                view.hdr,
+                view.format,
                 encoded,
                 || {
                     cache.queue_render_pipeline(specialized_pipeline(
                         layout.clone(),
                         samples,
-                        view.hdr,
+                        view.format,
                         encoded,
                     ))
                 },

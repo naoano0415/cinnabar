@@ -1,13 +1,10 @@
 //! Checks shader-pack camera admission and native queue replacement.
 
-use super::super::load_driver::loader_key;
 use super::super::loader::load;
 use super::super::pipelines::GpuContext;
 use super::*;
 use bevy::render::renderer::RenderAdapter;
 use bevy::render::view::Msaa;
-use std::path::PathBuf;
-use std::sync::mpsc;
 
 #[test]
 fn shaderpack_render_schedule_initializes_without_a_selected_pack() {
@@ -124,18 +121,6 @@ fn opted_in_cameras_admit_single_sample_depth_sampling() {
     assert_eq!(*app.world().get::<Msaa>(camera).unwrap(), Msaa::Off);
 }
 
-#[test]
-fn changing_the_option_file_starts_a_new_load() {
-    let mut request = ShaderPackRequest {
-        pack: Some(PathBuf::from("Outer/Inner")),
-        options: Some(PathBuf::from("Outer/Inner.txt")),
-        ..default()
-    };
-    let command_line = loader_key(&request, 0);
-    request.options = Some(PathBuf::from("Outer.txt"));
-    assert_ne!(loader_key(&request, 0), command_line);
-}
-
 /// An idle renderer must not need a GPU or pipeline cache to prepare optional kernels.
 #[test]
 fn unused_shader_support_never_initializes_gpu_work() {
@@ -167,10 +152,10 @@ fn four_buffer_devices_never_prepare_optional_layouts() {
             world.remove_resource::<LoadedShaderPack>();
         }
         let (device, _) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
-            required_limits: wgpu::Limits {
-                max_storage_buffers_per_shader_stage: 4,
-                ..default()
-            },
+            required_limits: crate::device_settings::with_storage_buffer_limit(
+                Default::default(),
+                4,
+            ),
             ..default()
         });
         world.insert_resource(RenderDevice::from(device));
@@ -218,10 +203,7 @@ fn four_buffer_pack_request_reports_failure_and_keeps_native_rendering() {
     });
     let adapter = bevy::tasks::block_on(instance.request_adapter(&default())).unwrap();
     let (device, queue) = bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: wgpu::Limits {
-            max_storage_buffers_per_shader_stage: 4,
-            ..default()
-        },
+        required_limits: crate::device_settings::with_storage_buffer_limit(Default::default(), 4),
         ..default()
     }))
     .unwrap();
@@ -263,40 +245,10 @@ fn four_buffer_pack_request_reports_failure_and_keeps_native_rendering() {
         ShaderPackStatus::Failed { reason, .. } if reason == &error));
     assert_eq!(world.resource::<ShaderPackSettledRevision>().0, 1);
     assert!(world.resource::<LoadedShaderPack>().0.is_none());
-    assert!(world.resource::<Loader>().job.is_none());
     world.run_system_once(configure_replacement).unwrap();
     assert_eq!(
         *world.resource::<ShaderPackDrawnCategories>(),
         ShaderPackDrawnCategories::default()
-    );
-}
-
-/// Turning the pack off cancels and drops a running worker at once, unloading immediately.
-#[test]
-fn off_cancels_a_running_load_without_waiting_for_its_worker() {
-    use bevy::ecs::system::RunSystemOnce;
-    let first_path = PathBuf::from("Dusk.zip");
-    let mut world = World::new();
-    world.init_resource::<ShaderPackRequest>();
-    world.init_resource::<ShaderPackFrameInputs>();
-    world.init_resource::<ShaderPackSettledRevision>();
-    world.init_resource::<LoadedShaderPack>();
-    let mut progress = ShaderPackLoadProgress::default();
-    let first = progress.start();
-    world.insert_resource(progress);
-    world.insert_resource(ShaderPackStatus::Loading(first_path.clone()));
-    let (_running, receive) = mpsc::channel();
-    world.insert_resource(Loader {
-        key: Some((first_path, None, 0, 0)),
-        job: Some(Mutex::new(receive)),
-    });
-    world.run_system_once(drive_loader).unwrap();
-    assert!(first.is_cancelled());
-    let loader = world.resource::<Loader>();
-    assert!(loader.job.is_none() && loader.key.is_none());
-    assert_eq!(
-        *world.resource::<ShaderPackStatus>(),
-        ShaderPackStatus::Idle
     );
 }
 

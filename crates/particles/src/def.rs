@@ -2,15 +2,10 @@
 
 use serde_json::Value;
 
-use super::molang::{Interner, Program, variable_key};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Material {
-    Alpha,
-    Blend,
-    Opaque,
-    Add,
-}
+use super::{
+    material::{Material, ParticleMaterials},
+    molang::{Interner, Program, variable_key},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextureSource {
@@ -237,6 +232,7 @@ pub struct EffectDef {
     pub material: Material,
     pub texture: TextureSource,
     pub interner: Interner,
+    pub reads_in_water: bool,
     pub curves: Vec<Curve>,
     pub events: Vec<(Box<str>, EventNode)>,
     pub emitter: EmitterDef,
@@ -244,19 +240,26 @@ pub struct EffectDef {
 }
 
 /// Parses one `particle_effect` document; `None` when it lacks the required structure.
-#[must_use]
+#[cfg(test)]
 pub fn parse_effect(bytes: &[u8]) -> Option<EffectDef> {
+    parse_effect_with(bytes, &ParticleMaterials::default())
+}
+
+/// Parses one `particle_effect` document, reading its material from `materials`; `None` when it
+/// lacks the required structure.
+#[must_use]
+pub fn parse_effect_with(bytes: &[u8], materials: &ParticleMaterials) -> Option<EffectDef> {
     let root: Value = pack_json::parse_jsonc(bytes).ok()?;
     let effect = root.get("particle_effect")?;
     let description = effect.get("description")?;
     let identifier = description.get("identifier")?.as_str()?;
     let render = description.get("basic_render_parameters")?;
-    let material = match render.get("material").and_then(Value::as_str) {
-        Some(name) if name.contains("blend") => Material::Blend,
-        Some(name) if name.contains("opaque") => Material::Opaque,
-        Some(name) if name.contains("add") => Material::Add,
-        _ => Material::Alpha,
-    };
+    let material = materials.resolve(
+        render
+            .get("material")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
     let texture = match render.get("texture").and_then(Value::as_str)? {
         "atlas.terrain" => TextureSource::Terrain,
         "atlas.items" => TextureSource::Items,
@@ -307,6 +310,7 @@ pub fn parse_effect(bytes: &[u8]) -> Option<EffectDef> {
         identifier: identifier.into(),
         material,
         texture,
+        reads_in_water: interner.reads_in_water,
         interner,
         curves,
         events,
@@ -844,10 +848,10 @@ fn parse_event(value: &Value, it: &mut Interner) -> Option<EventNode> {
             Some("particle_with_velocity") => SpawnKind::ParticleWithVelocity,
             _ => SpawnKind::Emitter,
         };
-        nodes.push(EventNode::Spawn {
-            effect: effect.get("effect")?.as_str()?.into(),
-            kind,
-        });
+        let effect = effect.get("effect")?.as_str()?.into();
+        // Child initialization inherits the parent's last water sample, even after a reload.
+        it.reads_in_water = true;
+        nodes.push(EventNode::Spawn { effect, kind });
     }
     if let Some(name) = value
         .get("sound_effect")

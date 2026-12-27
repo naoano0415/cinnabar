@@ -167,10 +167,11 @@ pub(super) fn sample_clips_reused<'a>(
                 _ => {}
             }
         }
-        if let Some(cacheable) = budget.static_draw.as_mut() {
-            *cacheable &= weighted.blend.is_none()
-                && clip.loop_mode != EntityAnimationLoop::Once
-                && clip.anim_time_update.is_none();
+        if weighted.blend.is_some()
+            || clip.loop_mode == EntityAnimationLoop::Once
+            || clip.anim_time_update.is_some()
+        {
+            budget.static_draw = None;
         }
         let length = clip.length_seconds.get();
         // A clip's own clock starts when its controller state was entered.
@@ -211,8 +212,8 @@ pub(super) fn sample_clips_reused<'a>(
             }
         }
         for channel in channels {
-            if let Some(cacheable) = budget.static_draw.as_mut() {
-                *cacheable &= channel.keyframe_count == 1;
+            if channel.keyframe_count != 1 {
+                budget.static_draw = None;
             }
             budget.charge_work()?;
             let Some(index) = channel_bones.resolve(channel) else {
@@ -504,7 +505,7 @@ fn sample_channel(
     }
 }
 
-/// Composes skeletons without retained programs, including alternate render and skin layers.
+/// Composes skeletons without retained programs.
 pub(super) fn compose_pose(
     bones: &[RuntimeBone],
     local: &[LocalDelta],
@@ -571,19 +572,21 @@ fn compose_bone(
     let (root_pivot, root_rotation) = match bone.attachable_root {
         AttachableRootFrame::Actor => (bone.pivot, bone.rotation),
         AttachableRootFrame::MatchingOwnerName => ([0.0; 3], [0.0; 3]),
-        AttachableRootFrame::BindingExpression => (
-            [
-                bone.pivot[0],
-                bone.pivot[1] - MODEL_PART_ORIGIN_Y,
-                bone.pivot[2],
-            ],
-            bone.rotation,
-        ),
+        AttachableRootFrame::BindingExpression | AttachableRootFrame::BindingTarget => {
+            let origin = bone
+                .parent
+                .and_then(|parent| bones.get(parent))
+                .map_or([0.0, MODEL_PART_ORIGIN_Y, 0.0], |parent| parent.pivot);
+            (
+                std::array::from_fn(|axis| bone.pivot[axis] - origin[axis]),
+                bone.rotation,
+            )
+        }
     };
+    let frame_parent = bone.frame_parent();
     // Pivots are already in the X-mirrored rig frame; authored offsets and angles are not.
     let translation = std::array::from_fn(|axis| {
-        let parent_pivot = bone
-            .parent
+        let parent_pivot = frame_parent
             .and_then(|parent| bones.get(parent))
             .map_or(0.0, |parent| parent.pivot[axis]);
         let offset = if axis == 0 {
@@ -596,7 +599,7 @@ fn compose_bone(
     let [x, y, z] = std::array::from_fn(|axis| root_rotation[axis] + delta.rotation[axis]);
     // Authored X and Y angles turn against the right-hand rule in the mirrored frame.
     let rotation = quat_from_euler([-x, -y, z]);
-    let transform = if let Some(parent_index) = bone.parent {
+    let transform = if let Some(parent_index) = frame_parent {
         let parent = compose_bone(parent_index, bones, local, targets, transforms, visiting)?;
         let parent_scale = total_scale(&parent);
         let scaled = std::array::from_fn(|axis| translation[axis] * parent_scale[axis]);

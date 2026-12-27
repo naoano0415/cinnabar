@@ -6,7 +6,9 @@
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use crate::{AdmissionError, PackDependencies, ValidatedPack, ValidatedPackStack};
+use crate::{
+    AdmissionError, PackDependencies, ValidatedPack, ValidatedPackStack, parser::MANIFEST_NAMES,
+};
 
 /// A read-only merged namespace over one session's admitted packs.
 #[derive(Clone, Debug)]
@@ -65,16 +67,20 @@ impl LayeredPackView {
     /// Returns a bounded read and its layer index, counting from the highest priority pack.
     #[must_use]
     pub fn read_capped_with_layer(&self, path: &str, limit: u64) -> Option<(usize, Box<[u8]>)> {
-        if let Some(dependencies) = &self.dependencies {
-            dependencies.file(path, limit);
-        }
+        self.read_shared_with_layer(path, limit)
+            .map(|(index, bytes)| (index, Box::from(bytes.as_ref())))
+    }
+
+    /// Shares the winning plaintext without allocating another copy for a decoder.
+    pub fn read_shared_with_layer(&self, path: &str, limit: u64) -> Option<(usize, Arc<[u8]>)> {
+        self.track_file(path, limit);
         self.stack
             .packs()
             .iter()
             .rev()
             .enumerate()
             .find_map(|(index, pack)| {
-                let bytes = pack.read_file_with_limit(path, limit).ok()??;
+                let bytes = pack.read_shared(path, limit).ok()??;
                 Some((index, bytes))
             })
     }
@@ -91,9 +97,7 @@ impl LayeredPackView {
         path: &'a str,
         limit: u64,
     ) -> impl DoubleEndedIterator<Item = Box<[u8]>> + 'a {
-        if let Some(dependencies) = &self.dependencies {
-            dependencies.file(path, limit);
-        }
+        self.track_file(path, limit);
         self.stack
             .packs()
             .iter()
@@ -106,6 +110,13 @@ impl LayeredPackView {
             pack,
             dependencies: self.dependencies.as_ref(),
         })
+    }
+
+    /// Records an exact deferred read, including a missing file or a rejected override.
+    pub fn track_file(&self, path: &str, limit: u64) {
+        if let Some(dependencies) = &self.dependencies {
+            dependencies.file(path, limit);
+        }
     }
 
     /// Records that a later consumer may read any file under `prefix` after compilation ends.
@@ -135,12 +146,17 @@ impl LayeredPackView {
         paths.into_iter().collect()
     }
 
-    /// Lists only matching suffixes, recording that filtered namespace as the dependency.
-    #[must_use]
-    pub fn list_with_suffixes(&self, prefix: &str, suffixes: &[&str]) -> Vec<&str> {
+    /// Records a filtered name set independently of the layer that supplies each file.
+    pub fn track_directory_with_suffixes(&self, prefix: &str, suffixes: &[&str]) {
         if let Some(dependencies) = &self.dependencies {
             dependencies.directory_with_suffixes(prefix, suffixes);
         }
+    }
+
+    /// Lists only matching suffixes, recording that filtered namespace as the dependency.
+    #[must_use]
+    pub fn list_with_suffixes(&self, prefix: &str, suffixes: &[&str]) -> Vec<&str> {
+        self.track_directory_with_suffixes(prefix, suffixes);
         let mut paths = BTreeSet::new();
         for pack in self.stack.packs() {
             paths.extend(
@@ -169,12 +185,29 @@ impl<'a> PackLayer<'a> {
         self.pack.files_under(prefix)
     }
 
+    /// The engine version this pack's manifest has definitions load for, or `None` when it
+    /// states none the client reads.
+    pub fn engine_version(&self) -> Option<[u16; 3]> {
+        let manifest = MANIFEST_NAMES
+            .into_iter()
+            .find_map(|name| self.read_file(name).ok().flatten())?;
+        crate::manifest::engine_version(&manifest)
+    }
+
     /// Records successful and missing layer reads so a newly added override invalidates them.
     pub fn read_file(&self, path: &str) -> Result<Option<Box<[u8]>>, AdmissionError> {
         if let Some(dependencies) = self.dependencies {
             dependencies.file(path, u64::MAX);
         }
         self.pack.read_file(path)
+    }
+
+    /// Shares a layer's bytes and records the same dependency as an owned read.
+    pub fn read_shared(&self, path: &str) -> Result<Option<Arc<[u8]>>, AdmissionError> {
+        if let Some(dependencies) = self.dependencies {
+            dependencies.file(path, u64::MAX);
+        }
+        self.pack.read_shared(path, u64::MAX)
     }
 
     /// The indexed entry size without a read; changes still invalidate the subscriber.

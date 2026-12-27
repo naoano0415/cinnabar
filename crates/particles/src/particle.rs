@@ -4,22 +4,95 @@ use std::sync::Arc;
 
 use super::{
     def::{Curve, CurveKind, Motion},
-    emitter::{Emitter, Outputs, transform},
-    molang::{Program, Queries, Rng, V_PARTICLE_AGE},
-    world::{Fluid, ParticleWorld},
+    emitter::{Emitter, EventSource, Outputs, transform},
+    molang::{Program, Queries, Rng, V_PARTICLE_AGE, Variables},
+    world::{CollisionBoxes, Fluid, ParticleWorld},
 };
+
+/// The built-ins plus four authored variables fit in the particle itself.
+const INLINE_SLOTS: usize = 16;
+
+#[derive(Clone)]
+pub(super) enum ParticleVars {
+    Inline([f32; INLINE_SLOTS], u8),
+    Heap(Vec<f32>),
+}
+
+impl ParticleVars {
+    /// Copies emitter variables once, including any unassigned slots.
+    pub(super) fn copy_from(values: &[f32]) -> Self {
+        if values.len() > INLINE_SLOTS {
+            return Self::Heap(values.to_vec());
+        }
+        let mut slots = [f32::NAN; INLINE_SLOTS];
+        slots[..values.len()].copy_from_slice(values);
+        Self::Inline(slots, values.len() as u8)
+    }
+}
+
+impl std::ops::Deref for ParticleVars {
+    type Target = [f32];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline(values, len) => &values[..usize::from(*len)],
+            Self::Heap(values) => values,
+        }
+    }
+}
+
+impl Variables for ParticleVars {
+    fn set(&mut self, slot: u16, value: f32) {
+        match self {
+            Self::Inline(values, len) if usize::from(slot) < INLINE_SLOTS => {
+                *len = (*len).max(slot as u8 + 1);
+                values[usize::from(slot)] = value;
+            }
+            Self::Inline(..) => {
+                let mut values = self.to_vec();
+                values.set(slot, value);
+                *self = Self::Heap(values);
+            }
+            Self::Heap(values) => values.set(slot, value),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn variable_spill_preserves_nan_gaps_and_the_emitter_copy() {
+    let emitter = [2.0; 12];
+    let (mut vars, allocations) = test_alloc::count(|| ParticleVars::copy_from(&emitter));
+    assert_eq!(allocations, 0);
+    vars.set(15, 8.0);
+    vars.set(0, -3.0);
+    assert!(matches!(vars, ParticleVars::Inline(..)));
+    vars.set(255, 1.0);
+    assert_eq!(emitter[0], 2.0);
+    assert_eq!((vars[0], vars[15], vars[255]), (-3.0, 8.0, 1.0));
+    assert!(
+        vars[12..15]
+            .iter()
+            .chain(&vars[16..255])
+            .all(|v| v.is_nan())
+    );
+    let copy = ParticleVars::copy_from(&vars);
+    assert_eq!(copy[255], 1.0);
+}
 
 pub struct Particle {
     /// World position, or emitter-local when the effect uses local-space positions.
     pub pos: [f32; 3],
-    pub prev: [f32; 3],
+    /// What 32-bit rounding took from `pos`. Motion continues from their sum, because a frame's
+    /// step can be smaller than the spacing of 32-bit positions far from the origin.
+    pub remainder: [f32; 3],
     pub vel: [f32; 3],
     pub age: f32,
     pub lifetime: f32,
     /// Degrees.
     pub rotation: f32,
     pub rotation_rate: f32,
-    pub vars: Vec<f32>,
+    pub vars: ParticleVars,
     pub plane_side: f32,
     pub timeline_next: usize,
     pub travelled: f32,
@@ -32,10 +105,10 @@ pub struct Particle {
 
 impl Particle {
     #[must_use]
-    pub fn new(pos: [f32; 3], vel: [f32; 3], lifetime: f32, vars: Vec<f32>) -> Self {
+    pub fn new(pos: [f32; 3], vel: [f32; 3], lifetime: f32, vars: ParticleVars) -> Self {
         Self {
             pos,
-            prev: pos,
+            remainder: [0.0; 3],
             vel,
             age: 0.0,
             lifetime,
@@ -52,22 +125,44 @@ impl Particle {
     }
 }
 
+/// `position` before 32-bit rounding took `remainder` from it.
+pub(super) fn exact(position: [f32; 3], remainder: [f32; 3]) -> [f64; 3] {
+    std::array::from_fn(|axis| f64::from(position[axis]) + f64::from(remainder[axis]))
+}
+
+/// `exact` rounded to 32 bits, and what that rounding took away.
+fn split(exact: [f64; 3]) -> ([f32; 3], [f32; 3]) {
+    let rounded = exact.map(|value| value as f32);
+    let remainder = std::array::from_fn(|axis| (exact[axis] - f64::from(rounded[axis])) as f32);
+    (rounded, remainder)
+}
+
+/// `position + remainder + offset`, rounded to 32 bits, and what that rounding took away.
+pub(super) fn offset_exact(
+    position: [f32; 3],
+    remainder: [f32; 3],
+    offset: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let from = exact(position, remainder);
+    split(std::array::from_fn(|axis| {
+        from[axis] + f64::from(offset[axis])
+    }))
+}
+
+/// `end - start`, each a rounded position with what that rounding took away.
+pub(super) fn span_exact(start: ([f32; 3], [f32; 3]), end: ([f32; 3], [f32; 3])) -> [f32; 3] {
+    let (start, end) = (exact(start.0, start.1), exact(end.0, end.1));
+    std::array::from_fn(|axis| (end[axis] - start[axis]) as f32)
+}
+
 /// Smaller authored direction vectors do not define a stable orientation.
 const PARAMETRIC_DIRECTION_MIN_LENGTH: f32 = 1e-4;
 
-const CONTACT_EPSILON: f32 = 1e-4;
-
-fn set_var(vars: &mut Vec<f32>, slot: u16, value: f32) {
-    let slot = slot as usize;
-    if slot >= vars.len() {
-        vars.resize(slot + 1, f32::NAN);
-    }
-    vars[slot] = value;
-}
+const CONTACT_EPSILON: f64 = 1e-4;
 
 pub(super) fn eval3(
     programs: &[Program; 3],
-    vars: &mut Vec<f32>,
+    vars: &mut ParticleVars,
     rng: &mut Rng,
     queries: &Queries,
 ) -> [f32; 3] {
@@ -139,7 +234,12 @@ pub(super) fn curve_value(curve: &Curve, t: f32) -> f32 {
     }
 }
 
-pub(super) fn eval_curves(curves: &[Curve], vars: &mut Vec<f32>, rng: &mut Rng, queries: &Queries) {
+pub(super) fn eval_curves(
+    curves: &[Curve],
+    vars: &mut ParticleVars,
+    rng: &mut Rng,
+    queries: &Queries,
+) {
     for curve in curves {
         let range = curve.range.eval(vars, rng, queries);
         let input = curve.input.eval(vars, rng, queries);
@@ -148,7 +248,7 @@ pub(super) fn eval_curves(curves: &[Curve], vars: &mut Vec<f32>, rng: &mut Rng, 
         } else {
             input / range
         };
-        set_var(vars, curve.slot, curve_value(curve, t));
+        vars.set(curve.slot, curve_value(curve, t));
     }
 }
 
@@ -168,73 +268,111 @@ fn integrate(velocity: f32, acceleration: f32, drag: f32, dt: f32) -> (f32, f32)
     (velocity, velocity * dt)
 }
 
-fn overlaps(boxes: &[[f32; 6]], c: [f32; 3], r: f32) -> bool {
-    boxes.iter().any(|b| {
-        c[0] + r > b[0] + CONTACT_EPSILON
-            && c[0] - r < b[3] - CONTACT_EPSILON
-            && c[1] + r > b[1] + CONTACT_EPSILON
-            && c[1] - r < b[4] - CONTACT_EPSILON
-            && c[2] + r > b[2] + CONTACT_EPSILON
-            && c[2] - r < b[5] - CONTACT_EPSILON
-    })
+/// Where a particle of radius `r` touches the two faces of `b` on `axis`. These are 32-bit
+/// positions, so a particle resting on a face has no remainder there and is not inside the box.
+fn contacts(b: &[f32; 6], axis: usize, r: f32) -> [f64; 2] {
+    [b[axis] - r, b[axis + 3] + r].map(f64::from)
 }
 
-/// Sweeps `prev -> pos` axis by axis against solid boxes; returns the impact speed on contact.
+/// Whether a particle of radius `r` centred at `c` reaches between the faces of `b` on `axis`.
+fn overlaps(b: &[f32; 6], axis: usize, c: [f64; 3], r: f32) -> bool {
+    let [min, max] = contacts(b, axis, r);
+    c[axis] > min + CONTACT_EPSILON && c[axis] < max - CONTACT_EPSILON
+}
+
+/// Sweeps the particle's step from `start`, its previous exact position, axis by axis against
+/// solid boxes; returns the impact speed on contact.
 fn resolve_collision(
     particle: &mut Particle,
+    start: [f64; 3],
     radius: f32,
     restitution: f32,
     world: &dyn ParticleWorld,
-    boxes: &mut Vec<[f32; 6]>,
+    boxes: &mut CollisionBoxes<'_>,
 ) -> Option<f32> {
     boxes.clear();
-    let min = std::array::from_fn(|i| particle.prev[i].min(particle.pos[i]) - radius);
-    let max = std::array::from_fn(|i| particle.prev[i].max(particle.pos[i]) + radius);
-    world.solid_boxes(min, max, boxes);
-    if boxes.is_empty() || overlaps(boxes, particle.prev, radius) {
-        return None;
+    let end = exact(particle.pos, particle.remainder);
+    let reach = f64::from(radius);
+    // Round outward so that a box the particle only just reaches is not left out.
+    let min = std::array::from_fn(|i| ((start[i].min(end[i]) - reach) as f32).next_down());
+    let max = std::array::from_fn(|i| ((start[i].max(end[i]) + reach) as f32).next_up());
+    world.sweep_boxes(min, max, boxes);
+    match boxes.as_slice() {
+        [] => None,
+        [b] => resolve_contacts(
+            particle,
+            start,
+            end,
+            radius,
+            restitution,
+            std::iter::once(b),
+        ),
+        many => resolve_contacts(particle, start, end, radius, restitution, many.iter()),
     }
-    let motion: [f32; 3] = std::array::from_fn(|i| particle.pos[i] - particle.prev[i]);
-    let mut current = particle.prev;
+}
+
+/// A single contact uses the same clipping arithmetic without a variable-length inner loop.
+#[inline]
+fn resolve_contacts<'a>(
+    particle: &mut Particle,
+    start: [f64; 3],
+    end: [f64; 3],
+    radius: f32,
+    restitution: f32,
+    boxes: impl ExactSizeIterator<Item = &'a [f32; 6]> + Clone,
+) -> Option<f32> {
+    let mut current = start;
     let mut impact: Option<f32> = None;
-    for axis in [1usize, 0, 2] {
-        let mut candidate = current;
-        candidate[axis] += motion[axis];
-        let mut limit = candidate[axis];
-        for b in boxes.iter() {
-            let across = (0..3).filter(|&j| j != axis).all(|j| {
-                candidate[j] + radius > b[j] + CONTACT_EPSILON
-                    && candidate[j] - radius < b[j + 3] - CONTACT_EPSILON
-            });
-            if !across {
+    for [axis, u, v] in [[1, 0, 2], [0, 1, 2], [2, 0, 1]] {
+        let target = end[axis];
+        if axis != 1 && target == start[axis] {
+            current[axis] = target;
+            continue;
+        }
+        let mut limit = target;
+        for b in boxes.clone() {
+            if !overlaps(b, u, current, radius) || !overlaps(b, v, current, radius) {
                 continue;
             }
-            if motion[axis] > 0.0 {
-                let face = b[axis] - radius;
-                if face < limit && face >= current[axis] - CONTACT_EPSILON {
-                    limit = face;
+            let [near, far] = contacts(b, axis, radius);
+            // The first pass still has the complete starting position. Reject containment
+            // before committing any of the candidate floor contacts.
+            if axis == 1
+                && start[axis] > near + CONTACT_EPSILON
+                && start[axis] < far - CONTACT_EPSILON
+            {
+                return None;
+            }
+            if target > start[axis] {
+                if near < limit && near >= start[axis] - CONTACT_EPSILON {
+                    limit = near;
                 }
-            } else if motion[axis] < 0.0 {
-                let face = b[axis + 3] + radius;
-                if face > limit && face <= current[axis] + CONTACT_EPSILON {
-                    limit = face;
-                }
+            } else if target < start[axis] && far > limit && far <= start[axis] + CONTACT_EPSILON {
+                limit = far;
             }
         }
-        if limit != candidate[axis] {
-            candidate[axis] = limit;
+        current[axis] = limit;
+        if limit != target {
             let speed = particle.vel[axis].abs();
             impact = Some(impact.map_or(speed, |best| best.max(speed)));
             particle.vel[axis] = -particle.vel[axis] * restitution;
+            // No remaining axis can overlap the only box after reaching its face.
+            if boxes.len() == 1 && end.iter().all(|v| v.is_finite()) {
+                current = end;
+                current[axis] = limit;
+                break;
+            }
         }
-        current = candidate;
     }
-    particle.pos = current;
+    (particle.pos, particle.remainder) = split(current);
     impact
 }
 
-fn cell(position: [f32; 3]) -> [i32; 3] {
-    position.map(|c| c.floor() as i32)
+/// The block that holds `position` before 32-bit rounding took `remainder` from it. Like a contact,
+/// a position a hair below a face lies on it, so noise never puts an effect on the ground into the
+/// block below.
+pub(super) fn cell(position: [f32; 3], remainder: [f32; 3]) -> [i32; 3] {
+    exact(position, remainder).map(|value| (value + CONTACT_EPSILON).floor() as i32)
 }
 
 impl Emitter {
@@ -246,27 +384,30 @@ impl Emitter {
         boxes: &mut Vec<[f32; 6]>,
         output: &mut Outputs,
     ) {
+        let mut boxes = CollisionBoxes::new(boxes);
         let def = Arc::clone(&self.def);
         let local = def.emitter.local_position;
         // Actor-bound emitters keep the actor's water fact rather than their locator's cell.
-        if self.actor_attachment.is_none() {
-            self.queries.is_in_water = f32::from(world.fluid(cell(self.pos)) == Fluid::Water);
+        if def.reads_in_water && self.actor_attachment.is_none() {
+            let fluid = world.fluid(cell(self.pos, self.remainder));
+            self.queries.is_in_water = f32::from(fluid == Fluid::Water);
         }
         let (origin, basis, queries) = (self.pos, self.basis, self.queries.clone());
+        let origin_remainder = self.remainder;
         let mut particles = std::mem::take(&mut self.particles);
         // Event names borrow the definition; firing them must not allocate per particle.
-        let mut pending: Vec<(&str, [f32; 3], [f32; 3])> = Vec::new();
+        let mut pending: Vec<(&str, EventSource)> = Vec::new();
         let rng = &mut self.rng;
         particles.retain_mut(|p| {
             let previous_travelled = p.travelled;
             let previously_scanned = std::mem::take(&mut p.loop_scanned);
             p.age += dt;
-            set_var(&mut p.vars, V_PARTICLE_AGE, p.age);
+            p.vars.set(V_PARTICLE_AGE, p.age);
             eval_curves(&def.curves, &mut p.vars, rng, &queries);
             if let Some(update) = &def.particle.per_update {
                 update.eval(&mut p.vars, rng, &queries);
             }
-            p.prev = p.pos;
+            let start = exact(p.pos, p.remainder);
             match &def.particle.motion {
                 Motion::Dynamic {
                     acceleration,
@@ -285,9 +426,7 @@ impl Emitter {
                     if def.emitter.local_velocity && !local {
                         shifts = transform(&basis, shifts);
                     }
-                    for (component, shift) in p.pos.iter_mut().zip(shifts) {
-                        *component += shift;
-                    }
+                    (p.pos, p.remainder) = offset_exact(p.pos, p.remainder, shifts);
                     let spin_acc = rotation_acceleration.eval(&mut p.vars, rng, &queries);
                     let spin_drag = rotation_drag.eval(&mut p.vars, rng, &queries);
                     let rate = p.rotation_rate + (spin_acc - spin_drag * p.rotation_rate) * dt;
@@ -301,11 +440,10 @@ impl Emitter {
                 } => {
                     if let Some(position) = position {
                         let relative = eval3(position, &mut p.vars, rng, &queries);
-                        p.pos = if local {
-                            relative
+                        (p.pos, p.remainder) = if local {
+                            (relative, [0.0; 3])
                         } else {
-                            let rotated = transform(&basis, relative);
-                            std::array::from_fn(|i| origin[i] + rotated[i])
+                            offset_exact(origin, origin_remainder, transform(&basis, relative))
                         };
                     }
                     if let Some(direction) = direction {
@@ -346,7 +484,9 @@ impl Emitter {
                     .restitution
                     .eval(&mut p.vars, rng, &queries)
                     .clamp(0.0, 1.0);
-                if let Some(speed) = resolve_collision(p, radius, restitution, world, boxes) {
+                if let Some(speed) =
+                    resolve_collision(p, start, radius, restitution, world, &mut boxes)
+                {
                     let drag = collision.drag.eval(&mut p.vars, rng, &queries).max(0.0);
                     let damp = (1.0 - drag * dt).max(0.0);
                     p.vel = p.vel.map(|c| c * damp);
@@ -355,8 +495,13 @@ impl Emitter {
                             output.budget.skip_deferred(collision.events.len() - index);
                             break;
                         }
+                        let source = EventSource {
+                            position: p.pos,
+                            remainder: p.remainder,
+                            velocity: p.vel,
+                        };
                         if speed >= event.min_speed
-                            && !defer(output, &mut pending, &event.event, p.pos, p.vel)
+                            && !defer(output, &mut pending, &event.event, source)
                         {
                             output
                                 .budget
@@ -369,17 +514,21 @@ impl Emitter {
                     }
                 }
             }
-            let world_pos: [f32; 3] = if local {
-                let rotated = transform(&basis, p.pos);
-                std::array::from_fn(|i| origin[i] + rotated[i])
+            let (position, remainder) = if local {
+                offset_exact(origin, origin_remainder, transform(&basis, p.pos))
             } else {
-                p.pos
+                (p.pos, p.remainder)
+            };
+            let source = EventSource {
+                position,
+                remainder,
+                velocity: p.vel,
             };
             if let Some(plane) = def.particle.kill_plane {
-                let rel: [f32; 3] = if local {
+                let rel = if local {
                     p.pos
                 } else {
-                    std::array::from_fn(|i| p.pos[i] - origin[i])
+                    span_exact((origin, origin_remainder), (p.pos, p.remainder))
                 };
                 let side = plane[0] * rel[0] + plane[1] * rel[1] + plane[2] * rel[2] + plane[3];
                 if p.plane_side * side < 0.0 {
@@ -390,7 +539,7 @@ impl Emitter {
                 && (!def.particle.expire_if_not_in.is_empty()
                     || !def.particle.expire_if_in.is_empty())
             {
-                let identity = world.block_identity(cell(world_pos));
+                let identity = world.block_identity(cell(position, remainder));
                 if !def.particle.expire_if_not_in.is_empty()
                     && !identity.is_some_and(|id| def.particle.expire_if_not_in.contains(id))
                 {
@@ -401,16 +550,17 @@ impl Emitter {
                 }
             }
 
+            let end = exact(p.pos, p.remainder);
             p.travelled += (0..3)
-                .map(|i| (p.pos[i] - p.prev[i]).powi(2))
-                .sum::<f32>()
-                .sqrt();
+                .map(|i| (end[i] - start[i]).powi(2))
+                .sum::<f64>()
+                .sqrt() as f32;
             while let Some((distance, event)) = def.particle.travel_events.get(p.travel_next) {
                 if *distance > p.travelled {
                     break;
                 }
                 p.travel_next += 1;
-                if !defer(output, &mut pending, event, world_pos, p.vel) {
+                if !defer(output, &mut pending, event, source) {
                     let skipped = def.particle.travel_events[p.travel_next..]
                         .partition_point(|(distance, _)| *distance <= p.travelled);
                     p.travel_next += skipped;
@@ -444,7 +594,7 @@ impl Emitter {
                     let due = crossed.min(p.loop_counts[index].saturating_add(8));
                     while p.loop_counts[index] < due {
                         p.loop_counts[index] += 1;
-                        if !defer(output, &mut pending, event, world_pos, p.vel) {
+                        if !defer(output, &mut pending, event, source) {
                             output.budget.skip_deferred(
                                 crossed.saturating_sub(p.loop_counts[index]) as usize,
                             );
@@ -459,7 +609,7 @@ impl Emitter {
                     break;
                 }
                 p.timeline_next += 1;
-                if !defer(output, &mut pending, event, world_pos, p.vel) {
+                if !defer(output, &mut pending, event, source) {
                     let skipped = def.particle.timeline[p.timeline_next..]
                         .partition_point(|(time, _)| *time <= p.age);
                     p.timeline_next += skipped;
@@ -469,7 +619,7 @@ impl Emitter {
             }
             if !alive {
                 for (index, event) in def.particle.expiration_events.iter().enumerate() {
-                    if !defer(output, &mut pending, event, world_pos, p.vel) {
+                    if !defer(output, &mut pending, event, source) {
                         output
                             .budget
                             .skip_deferred(def.particle.expiration_events.len() - index - 1);
@@ -481,8 +631,8 @@ impl Emitter {
         });
         self.particles = particles;
         let mut pending = pending.into_iter();
-        while let Some((event, position, velocity)) = pending.next() {
-            if !self.run_event(event, position, velocity, output) {
+        while let Some((event, source)) = pending.next() {
+            if !self.run_event(event, source, output) {
                 output.budget.skip_deferred(pending.len() + 1);
                 output.budget.skip_work(pending.len());
                 break;
@@ -494,15 +644,14 @@ impl Emitter {
 /// Reserves scheduling work and storage before borrowing a name into the after-retain queue.
 fn defer<'a>(
     output: &mut Outputs,
-    pending: &mut Vec<(&'a str, [f32; 3], [f32; 3])>,
+    pending: &mut Vec<(&'a str, EventSource)>,
     event: &'a str,
-    position: [f32; 3],
-    velocity: [f32; 3],
+    source: EventSource,
 ) -> bool {
     if !output.budget.defer() {
         return false;
     }
-    pending.push((event, position, velocity));
+    pending.push((event, source));
     true
 }
 
@@ -525,6 +674,79 @@ mod tests {
         fn fluid(&self, _block: [i32; 3]) -> Fluid {
             Fluid::None
         }
+    }
+
+    /// Repeating the only box must give the same impacts, signed zeros and position remainders.
+    #[test]
+    fn single_contacts_match_the_ordered_loop() {
+        let b = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let positions = [-0.5_f32, -0.1, 0.5, 1.1, 1.5];
+        for x in positions {
+            for y in positions {
+                for z in positions {
+                    let start = [x, y, z].map(f64::from);
+                    for target in [[0.5; 3], [1.25, -0.25, 1.25], [-0.25, 1.25, -0.25]] {
+                        let run = |single| {
+                            let mut p = Particle::new(
+                                target,
+                                [-0.0, -1.25, 2.0],
+                                1.0,
+                                ParticleVars::copy_from(&[]),
+                            );
+                            p.remainder = [1e-9, -1e-9, -0.0];
+                            let end = exact(p.pos, p.remainder);
+                            let impact = if single {
+                                resolve_contacts(&mut p, start, end, 0.1, 0.6, std::iter::once(&b))
+                            } else {
+                                resolve_contacts(&mut p, start, end, 0.1, 0.6, [b, b].iter())
+                            };
+                            (
+                                impact.map(f32::to_bits),
+                                [p.pos, p.remainder, p.vel].map(|v| v.map(f32::to_bits)),
+                            )
+                        };
+                        assert_eq!(run(true), run(false), "{start:?} to {target:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Containment in a later box cancels a pending floor hit before any velocity changes.
+    #[test]
+    fn inside_a_second_box_preserves_the_whole_step() {
+        struct Corner;
+        impl ParticleWorld for Corner {
+            fn solid_boxes(&self, min: [f32; 3], max: [f32; 3], out: &mut Vec<[f32; 6]>) {
+                Floor.solid_boxes(min, max, out);
+                out.push([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+            }
+
+            fn light(&self, _: [i32; 3]) -> (u8, u8) {
+                (0, 0)
+            }
+
+            fn fluid(&self, _: [i32; 3]) -> Fluid {
+                Fluid::None
+            }
+        }
+        let pos = [1.5, -0.25, 0.5];
+        let vel = [2.0, -1.5, -0.0];
+        let mut particle = Particle::new(pos, vel, 1.0, ParticleVars::copy_from(&[]));
+        let start = [0.5; 3];
+        let mut spill = Vec::new();
+        let mut boxes = CollisionBoxes::new(&mut spill);
+        let speed = resolve_collision(&mut particle, start, 0.1, 0.5, &Corner, &mut boxes);
+        assert_eq!(speed, None);
+        assert_eq!(particle.pos.map(f32::to_bits), pos.map(f32::to_bits));
+        assert_eq!(particle.vel.map(f32::to_bits), vel.map(f32::to_bits));
+        let speed = resolve_collision(&mut particle, start, 0.1, 0.5, &Floor, &mut boxes);
+        assert_eq!(speed, Some(1.5));
+        assert_eq!(particle.pos, [1.5, 0.1, 0.5]);
+        assert_eq!(
+            particle.vel.map(f32::to_bits),
+            [2.0, 0.75, -0.0].map(f32::to_bits)
+        );
     }
 
     fn falling(collision: &str) -> Emitter {
@@ -612,7 +834,8 @@ mod tests {
         let (velocity, shift) = integrate(1.0, -1.5, 0.0, 0.05);
         assert!((velocity - 0.925).abs() < 1e-6);
         assert!((shift - 0.04625).abs() < 1e-6);
-        let mut particle = Particle::new([0.0; 3], [1.0, 0.0, 0.0], 1.0, Vec::new());
+        let mut particle =
+            Particle::new([0.0; 3], [1.0, 0.0, 0.0], 1.0, ParticleVars::copy_from(&[]));
         for _ in 0..20 {
             let (velocity, shift) = integrate(particle.vel[0], -1.5, 0.0, 0.05);
             particle.vel[0] = velocity;
@@ -651,10 +874,22 @@ mod tests {
     }
     #[test]
     fn review_render_collision_detects_a_segment_crossing_the_whole_floor() {
-        let mut particle = Particle::new([0.0, -2.0, 0.0], [0.0, -4.0, 0.0], 1.0, Vec::new());
-        particle.prev = [0.0, 2.0, 0.0];
+        let mut particle = Particle::new(
+            [0.0, -2.0, 0.0],
+            [0.0, -4.0, 0.0],
+            1.0,
+            ParticleVars::copy_from(&[]),
+        );
+        let start = [0.0, 2.0, 0.0];
         assert_eq!(
-            resolve_collision(&mut particle, 0.1, 0.0, &Floor, &mut Vec::new()),
+            resolve_collision(
+                &mut particle,
+                start,
+                0.1,
+                0.0,
+                &Floor,
+                &mut CollisionBoxes::new(&mut Vec::new())
+            ),
             Some(4.0)
         );
         assert!((particle.pos[1] - 0.1).abs() < 1e-6);

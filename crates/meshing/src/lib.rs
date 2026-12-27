@@ -41,12 +41,12 @@ pub use chunk::build::{
     MeshOptions, mesh_sub_chunk, mesh_sub_chunk_in_neighbourhood,
     mesh_sub_chunk_in_neighbourhood_with_lighting, mesh_sub_chunk_in_neighbourhood_with_options,
     mesh_sub_chunk_in_neighbourhood_with_scratch, mesh_sub_chunk_with_lighting,
+    mesh_with_lazy_tint,
 };
 pub use classifier::BlockClassifier;
 pub use cloud::{
     CLOUD_CELL_BLOCKS, CLOUD_MASK_SIZE, CLOUD_THICKNESS_BLOCKS, CLOUD_TOP_Y, CLOUD_UNDERSIDE_Y,
-    CLOUD_WORLD_PERIOD, CloudFace, CloudMeshError, MAX_CLOUD_BYTES, MAX_CLOUD_QUADS,
-    PackedCloudQuad, cloud_face_shade, cloud_instance_origins, mesh_cloud_texture,
+    CLOUD_WORLD_PERIOD, CloudFace, CloudMeshError, MAX_CLOUD_QUADS, cloud_face_shade,
 };
 pub use color::debug_color;
 pub use contributors::{
@@ -57,14 +57,17 @@ pub use cube_layout::{
 };
 pub use lighting::{
     FULL_BRIGHT_BLOCK_LIGHT, FULL_BRIGHT_SKY_LIGHT, FullBrightLightSampler, MeshLightSample,
-    MeshLightSampler, bake_quad_lighting, bake_quad_lighting_with_sampler, bake_template_lighting,
-    bake_template_lighting_with_sampler, mesh_dependency_mask,
+    MeshLightSampler, QuadGeometry, TemplateContributor, bake_cube_face_lighting_with_sampler,
+    bake_quad_lighting, bake_quad_lighting_with_sampler, bake_template_lighting,
+    bake_template_lighting_for_contributor, bake_template_lighting_with_sampler,
+    mesh_dependency_mask,
 };
 pub use liquid::{CameraMedium, LiquidLevel, sample_camera_medium};
 pub use publication::{CHUNK_PUBLICATION_ORIGIN_BYTES, chunk_publication_byte_len};
 pub use types::{
     ChunkMesh, ChunkMeshStreamError, ChunkMeshStreams, DiagnosticGeometryCount,
-    DiagnosticGeometrySummary, Face, FaceConnectivity, LIGHT_SAMPLE_SHADE_FACE_SHIFT,
-    MAX_DIAGNOSTIC_IDENTITIES_PER_MESH, MODEL_REF_FLAG_RANDOM_OFFSET, Neighbourhood,
-    PackedLiquidQuad, PackedModelDrawRef, PackedModelRef, PackedQuad, PackedQuadLighting,
+    DiagnosticGeometrySummary, Face, FaceConnectivity, LIGHT_SAMPLE_DARKNESS_SHIFT,
+    LIGHT_SAMPLE_SHADE_FACE_SHIFT, MAX_DIAGNOSTIC_IDENTITIES_PER_MESH,
+    MODEL_REF_FLAG_RANDOM_OFFSET, Neighbourhood, PackedLiquidQuad, PackedModelDrawRef,
+    PackedModelRef, PackedQuad, PackedQuadLighting,
 };

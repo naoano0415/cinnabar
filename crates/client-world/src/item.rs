@@ -1,6 +1,6 @@
 mod use_profile;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, OnceLock},
 };
 pub use use_profile::{
@@ -14,7 +14,6 @@ use protocol::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::{ActorEventIdentity, ActorSourceTick};
 use actor_animation::ActorLifetimeId;
 
 mod armour;
@@ -88,6 +87,30 @@ pub struct CanonicalItemRegistryRecord {
     /// Compiled facts after applying the current registry's component payload.
     pub armour: assets::item::armour::ItemArmour,
     pub durability: assets::item::durability::ItemDurability,
+}
+
+/// One due step of the local player's eating or drinking, voiced without waiting for the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsumeStep {
+    pub network_id: i32,
+    pub metadata: u32,
+    /// The use ends with this step.
+    pub finishes: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActorSourceTick {
+    Packet(i64),
+    IngressSequence(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ActorEventIdentity {
+    pub session_id: u64,
+    pub dimension: i32,
+    pub actor_lifetime: u64,
+    pub ingress_sequence: u64,
+    pub source_tick: ActorSourceTick,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +206,7 @@ pub(crate) struct ItemStateStore {
     presentation_generation: Arc<()>,
     assets: Option<Arc<RuntimeEntityAssets>>,
     registry: BTreeMap<i32, CanonicalItemRegistryRecord>,
+    retail_only: bool,
     facts: inventory::SessionItemFacts,
     skipped_registries: u64,
     equipment: BTreeMap<EquipmentKey, ActorEquipmentSnapshot>,
@@ -233,6 +257,7 @@ impl ItemStateStore {
         Self {
             presentation_generation: Arc::new(()),
             assets,
+            retail_only: !registry.is_empty(),
             registry,
             facts: inventory::SessionItemFacts::default(),
             skipped_registries: 0,
@@ -311,6 +336,7 @@ impl ItemStateStore {
     pub(crate) fn clear(&mut self) {
         self.presentation_generation = Arc::new(());
         self.registry.clear();
+        self.retail_only = false;
         self.armor.clear();
         self.clear_actor_state();
     }
@@ -364,6 +390,27 @@ impl ItemStateStore {
         );
         if unresolved {
             self.retain_pending(key);
+        }
+    }
+
+    /// Sets a dropped stack's count, capped at the item's stack limit when known. Zero discards the
+    /// stack, so a later count cannot bring it back.
+    pub(crate) fn set_dropped_count(&mut self, lifetime: ActorLifetimeId, count: u8) {
+        let key = (lifetime, ActorHandedness::Right);
+        let Some(identity) = self
+            .get_in_hand(lifetime, ActorHandedness::Right)
+            .map(|equipment| equipment.item.identity)
+            .filter(|identity| !identity.is_empty())
+        else {
+            return;
+        };
+        let limit = self.animation_fact(identity.network_id).max_stack_size;
+        let count = limit.map_or(count, |limit| count.min(limit));
+        if count == 0 {
+            self.equipment.remove(&key);
+            self.pending.retain(|pending| *pending != key);
+        } else if let Some(equipment) = self.equipment.get_mut(&key) {
+            equipment.item.identity.count = u16::from(count);
         }
     }
 
@@ -461,6 +508,14 @@ impl ItemStateStore {
         *facts.get(network_id)
     }
 
+    /// Empty hands carry network ID zero and never inherit a registry entry's tags.
+    pub(crate) fn held_custom_tags(&self, network_id: i32) -> Option<Arc<BTreeSet<Arc<str>>>> {
+        if network_id == 0 {
+            return None;
+        }
+        self.facts.custom_tags(network_id)
+    }
+
     pub(crate) fn apply_registry(&mut self, registry: ItemRegistryEvent) -> bool {
         let Some(facts) = inventory::SessionItemFacts::from_registry(
             assets::facts::ItemFacts::builtin().expect("valid pinned item facts"),
@@ -476,7 +531,13 @@ impl ItemStateStore {
             }
             return false;
         };
-        let mut next = built_in_registry(self.assets.as_deref());
+        // The first server registry overlays the retail records constructed at startup.
+        let mut next = if self.retail_only {
+            std::mem::take(&mut self.registry)
+        } else {
+            built_in_registry(self.assets.as_deref())
+        };
+        self.retail_only = false;
         for entry in registry.entries.iter() {
             next.insert(
                 entry.network_id,
@@ -622,6 +683,21 @@ impl ItemStateStore {
             .map(|record| Arc::clone(&record.identifier))
     }
 
+    /// Whether an item that takes the interact button supplies its own interact text; `None`
+    /// for an item that does not take it.
+    pub(crate) fn interact_text(&self, network_id: i32) -> Option<bool> {
+        let record = self.registry.get(&network_id)?;
+        let declared = record.components.as_ref().and_then(|c| c.interact_text);
+        declared.or_else(|| assets::facts::native_interact_text(&record.identifier))
+    }
+
+    /// The identifier [`Self::canonicalize`] gives `stack`, without hashing or reading its NBT.
+    pub(crate) fn stack_identifier(&self, stack: &NetworkItemStack) -> Option<Arc<str>> {
+        (!stack.is_empty())
+            .then(|| self.identifier_for_network_id(stack.network_id))
+            .flatten()
+    }
+
     /// The network id the session gave an item identifier.
     pub(crate) fn network_id_for_identifier(&self, identifier: &str) -> Option<i32> {
         self.registry
@@ -762,6 +838,54 @@ mod equip_identity_tests {
             .find(|item| item.identifier.as_ref() == identifier)
             .unwrap()
             .network_id
+    }
+
+    #[test]
+    fn a_second_sparse_registry_restores_overridden_retail_items() {
+        let mut store = ItemStateStore::diagnostic();
+        let id = vanilla_network_id("minecraft:iron_sword");
+        let mut entry = protocol::vanilla_item_registry()
+            .iter()
+            .find(|item| item.network_id == id)
+            .unwrap()
+            .clone();
+        entry.identifier = Arc::from("test:replacement");
+        assert!(store.apply_registry(ItemRegistryEvent {
+            entries: Arc::from([entry])
+        }));
+        assert_eq!(
+            store.identifier_for_network_id(id).as_deref(),
+            Some("test:replacement")
+        );
+        assert!(store.apply_registry(ItemRegistryEvent {
+            entries: Arc::from([])
+        }));
+        assert_eq!(
+            store.identifier_for_network_id(id).as_deref(),
+            Some("minecraft:iron_sword")
+        );
+    }
+
+    /// Per-frame readers ask only for the identifier, so it must match the full resolve.
+    #[test]
+    fn stack_identifiers_match_canonical_stacks() {
+        let store = ItemStateStore::diagnostic();
+        let sword = vanilla_network_id("minecraft:iron_sword");
+        for (network_id, count) in [(sword, 1), (sword, 0), (0, 1), (0, 0), (i32::MAX, 1)] {
+            let extra: Arc<[u8]> = Arc::from([0_u8; 10]);
+            let stack = NetworkItemStack {
+                network_id,
+                count,
+                nbt_digest: Sha256::digest(&extra).into(),
+                extra_data: extra,
+                ..Default::default()
+            };
+            assert_eq!(
+                store.stack_identifier(&stack),
+                store.canonicalize(&stack).and_then(|item| item.identifier),
+                "{network_id} x{count}"
+            );
+        }
     }
 
     /// The held identity animation compares ignores count and reads durability from stack tags.

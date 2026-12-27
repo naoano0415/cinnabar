@@ -3,7 +3,7 @@
 
 use assets::entity::MolangFunction;
 
-use super::{Expr, MAX_TEMPS, Op, Queries, Query, Rng};
+use super::{ActorQuery, Expr, MAX_TEMPS, Op, Queries, Query, Rng};
 
 /// Programs needing at most this many pending values evaluate on an inline stack.
 const INLINE_STACK: usize = 32;
@@ -58,7 +58,7 @@ enum Inst {
 #[derive(Clone, Debug)]
 pub(super) struct Code {
     insts: Box<[Inst]>,
-    names: Box<[Box<str>]>,
+    names: Box<[ActorQuery]>,
     /// Most values pending at once during evaluation.
     stack: usize,
 }
@@ -85,7 +85,7 @@ pub(super) fn compile(statements: &[Expr]) -> Code {
 #[derive(Default)]
 struct Compiler {
     insts: Vec<Inst>,
-    names: Vec<Box<str>>,
+    names: Vec<ActorQuery>,
     depth: usize,
     max: usize,
 }
@@ -235,8 +235,20 @@ fn read_var(vars: &[f32], slot: u16) -> f32 {
 }
 
 impl Code {
+    /// Only emitted instructions can read the emitter's water query.
+    pub(super) fn reads_in_water(&self) -> bool {
+        self.insts
+            .iter()
+            .any(|inst| matches!(inst, Inst::Query(QueryRef::IsInWater)))
+    }
+
     /// Runs the program; the result is the `return` value or the last statement's value.
-    pub(super) fn eval(&self, vars: &mut Vec<f32>, rng: &mut Rng, queries: &Queries) -> f32 {
+    pub(super) fn eval(
+        &self,
+        vars: &mut impl super::Variables,
+        rng: &mut Rng,
+        queries: &Queries,
+    ) -> f32 {
         if self.stack <= INLINE_STACK {
             self.run(&mut [0.0f32; INLINE_STACK], vars, rng, queries)
         } else {
@@ -245,7 +257,13 @@ impl Code {
     }
 
     /// Executes on `stack`, which holds at least [`Code::stack`] values.
-    fn run(&self, stack: &mut [f32], vars: &mut Vec<f32>, rng: &mut Rng, queries: &Queries) -> f32 {
+    fn run(
+        &self,
+        stack: &mut [f32],
+        vars: &mut impl super::Variables,
+        rng: &mut Rng,
+        queries: &Queries,
+    ) -> f32 {
         let mut temps = [f32::NAN; MAX_TEMPS];
         let mut sp = 0usize;
         let mut pc = 0usize;
@@ -276,7 +294,7 @@ impl Code {
                         QueryRef::Named(index) => queries
                             .actor
                             .as_ref()
-                            .and_then(|values| values.get(self.names[index as usize].as_ref()))
+                            .and_then(|values| values.get(&self.names[index as usize]))
                             .copied()
                             .unwrap_or(0.0),
                     };
@@ -357,11 +375,7 @@ impl Code {
                     sp += 1;
                 }
                 Inst::AssignVar(slot) => {
-                    let slot_index = slot as usize;
-                    if slot_index >= vars.len() {
-                        vars.resize(slot_index + 1, f32::NAN);
-                    }
-                    vars[slot_index] = stack[sp - 1];
+                    vars.set(slot, stack[sp - 1]);
                     stack[sp - 1] = 0.0;
                 }
                 Inst::AssignTemp(slot) => {

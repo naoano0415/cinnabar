@@ -4,12 +4,17 @@ impl super::ActorRigSnapshot<'_> {
     /// Uses the displayed model's authored visibility box independently of collision metadata.
     #[must_use]
     pub fn culling_bounds(&self) -> SkinGeometryBounds {
+        self.visible_bounds().unwrap_or_default()
+    }
+
+    /// Returns only authored boxes, excluding the default frustum fallback.
+    #[must_use]
+    pub fn visible_bounds(&self) -> Option<SkinGeometryBounds> {
         if let Some(geometry) = self.skin_geometry {
-            return geometry.visible_bounds.unwrap_or_default();
+            return geometry.visible_bounds;
         }
         self.geometry_source()
             .and_then(|(assets, geometry)| assets.geometry_visible_bounds(geometry))
-            .unwrap_or_default()
     }
 }
 
@@ -52,6 +57,18 @@ pub struct ActorAnimationView {
 }
 
 impl ActorAnimationView {
+    /// Whether an actor is near enough to animate, whichever way the camera faces.
+    pub(crate) fn in_range(&self, feet: [f32; 3], player: bool) -> bool {
+        let offset: [f32; 3] = std::array::from_fn(|axis| feet[axis] - self.camera[axis]);
+        if player {
+            let head = [offset[0], offset[1] + 1.0, offset[2]];
+            head.iter().map(|value| value * value).sum::<f32>()
+                <= self.player_distance * self.player_distance
+        } else {
+            offset.iter().all(|value| value.abs() <= self.entity_radius)
+        }
+    }
+
     /// Keeps authored model bounds inside the guard-banded animation frustum.
     #[must_use]
     pub fn admits(
@@ -64,15 +81,7 @@ impl ActorAnimationView {
         if feet.iter().any(|value| !value.is_finite()) {
             return true;
         }
-        let offset: [f32; 3] = std::array::from_fn(|axis| feet[axis] - self.camera[axis]);
-        if player {
-            let head = [offset[0], offset[1] + 1.0, offset[2]];
-            if head.iter().map(|value| value * value).sum::<f32>()
-                > self.player_distance * self.player_distance
-            {
-                return false;
-            }
-        } else if offset.iter().any(|value| value.abs() > self.entity_radius) {
+        if !self.in_range(feet, player) {
             return false;
         }
         let (low, high) = bounds.at(feet, scale);

@@ -119,8 +119,11 @@ fn compiler_assigns_generic_birch_evergreen_and_self_colored_leaf_flags() {
 fn assetc_summary_reports_deterministic_cutout_material_count() {
     let (directory, resource_pack, records) = leaf_material_fixture();
     // Real registries always carry canonical air; the fixture appends one so
-    // the CLI path sees the same shape as a protocol triple.
-    let records = with_canonical_air(&records);
+    // the CLI path sees the same shape as a protocol triple. Decoding the
+    // historical encoding derives the traits a compiled registry records.
+    let records = assets::read_registry(&registry_bytes(&with_canonical_air(&records)))
+        .expect("derive fixture traits");
+    let protocol = assets::active_content_registry_protocol();
     let leaf_count = records
         .iter()
         .filter(|record| record.flags.contains(BlockFlags::LEAF_MODEL))
@@ -134,12 +137,12 @@ fn assetc_summary_reports_deterministic_cutout_material_count() {
     let light_registry = directory.path().join("light-registry.bin");
     let biome_registry = directory.path().join("biome-registry.bin");
     let source_manifest = directory.path().join("vanilla-source.json");
-    let output_blob = directory.path().join("vanilla-v1001.mcbea");
-    let registry_fixture = registry_bytes(&records);
+    let output_blob = directory.path().join("vanilla.mcbea");
+    let registry_fixture = registry_bytes_for_protocol(protocol, &records);
     fs::write(&registry, &registry_fixture).expect("write registry fixture");
     fs::write(
         &light_registry,
-        light_registry_bytes(&registry_fixture, records.len()),
+        light_registry_bytes_for_protocol(protocol, &registry_fixture, records.len()),
     )
     .expect("write light registry fixture");
     fs::write(&biome_registry, biome_registry_bytes(0, "minecraft:plains"))
@@ -188,7 +191,8 @@ fn assetc_summary_reports_deterministic_cutout_material_count() {
         source_manifest_sha256: canonical_source_manifest_sha256(br#"{"schema":1}"#),
         block_registry_sha256: Sha256::digest(&registry_fixture).into(),
         light_registry_sha256: Sha256::digest(
-            light_registry_bytes(&registry_fixture, records.len()).as_slice(),
+            light_registry_bytes_for_protocol(protocol, &registry_fixture, records.len())
+                .as_slice(),
         )
         .into(),
         biome_registry_sha256: Sha256::digest(biome_registry_bytes(0, "minecraft:plains")).into(),
@@ -926,7 +930,7 @@ fn compiler_real_pinned_pack_admits_only_exact_stained_glass_cube_records() {
     let compiled = compile_pack(Path::new(&pack), &records).expect("compile pinned stained glass");
     let fixture_air = fixture_air_id(&records) as usize;
     for (id, visual) in compiled.visuals.iter().enumerate() {
-        // Vanilla gives invisible bedrock the never-tessellated shape (BlockGraphics).
+        // Invisible bedrock produces no geometry.
         if id == fixture_air || records[id].name.as_ref() == "minecraft:invisible_bedrock" {
             assert_eq!(visual.kind, VisualKind::Invisible, "invisible block");
         } else if id < ordinary_count || records[id].name.as_ref() == "minecraft:slime" {

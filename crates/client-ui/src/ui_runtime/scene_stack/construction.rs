@@ -72,6 +72,16 @@ pub(in crate::ui_runtime) fn death_settings() -> ScreenSettings {
     }
 }
 
+/// Gives the built-in comparison its live backdrop and exclusive menu input.
+pub(in crate::ui_runtime) fn shader_comparison_settings(
+    mut settings: ScreenSettings,
+) -> ScreenSettings {
+    settings.render_game_behind = true;
+    settings.absorbs_input = true;
+    settings.should_steal_mouse = false;
+    settings
+}
+
 /// A data-driven form keeps the world drawn behind it, owns player input, frees the cursor and
 /// counts as a showing menu for later server requests: the default screen settings.
 fn data_driven_settings() -> ScreenSettings {
@@ -153,10 +163,14 @@ impl UiRuntime {
         let settings_form = self.server_forms().settings_form_active();
         // An answered form keeps absorbing input until its answer is sent.
         if self.server_forms().owns_input() && !settings_form {
-            visit(
-                Scene::ServerForm,
-                json(Some(form.map_or(SERVER_FORM_SCREEN, form_screen))),
+            let settings = form.map_or_else(
+                || ScreenSettings {
+                    force_render_below: true,
+                    ..ScreenSettings::default()
+                },
+                |entry| json(Some(form_screen(entry))),
             );
+            visit(Scene::ServerForm, settings);
         }
         if self.data_driven_ui().owns_input() {
             visit(Scene::DataDriven, data_driven_settings());
@@ -169,6 +183,8 @@ impl UiRuntime {
             };
             let settings = if screen == MenuScreen::Death {
                 death_settings()
+            } else if screen == MenuScreen::Settings && host.shader_comparison {
+                shader_comparison_settings(json(reference))
             } else {
                 json(reference)
             };

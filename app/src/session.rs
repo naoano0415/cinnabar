@@ -2,19 +2,19 @@
 //! runtime directory and teardown. The menu raises intents and renders the
 //! [`SessionStatus`] published here.
 
-use crate::{game_session::EndCause, runtime::network::resource_packs::PackApplication};
+use crate::game_session::EndCause;
 use bevy::{
     ecs::system::{NonSendMarker, SystemParam},
     prelude::{AppExit, Entity, MessageWriter, Query, Res, ResMut, Resource, With},
     window::PrimaryWindow,
     winit::WINIT_WINDOWS,
 };
+use client_packs::resource_packs::{PackApplication, reuse::CompiledStacks};
 use client_runtime::network::NetworkHandle;
 use client_runtime::session::{format_transfer_address, transfer_handoff_address};
 use launcher_host::{core_process::CoreProcessGuard, session_cleanup::SessionDirectoryGuard};
 
 use {
-    crate::runtime::network::CompiledStacks,
     client_shell::menu::{LauncherCoreSlot, MenuRuntime},
     session_world::{TransferNotice, record_fatal_error},
 };
@@ -31,11 +31,22 @@ use client_session::MAX_TRANSFER_CHAIN_HOPS;
 use join::{attempt_connect, poll_join};
 use slot::SessionSlot;
 
+/// Starts every local world's destination identity, ahead of the world's id.
+pub(crate) const LOCAL_IDENTITY: &str = "local:";
+
 type BlobCache = client_runtime::blob_cache::ClientBlobCacheOwner;
 type JoinAttempt = client_session::connection::JoinAttempt<SessionDirectoryGuard>;
 pub(crate) type JoinStage = client_session::connection::JoinStage<SessionDirectoryGuard>;
 
 use client_state::{JoinIntent, SessionStatus};
+
+/// World preparation runs once per launch. No join can complete after it fails.
+#[derive(Resource, Default)]
+pub(crate) struct WorldUnavailable {
+    notice_shown: bool,
+}
+
+impl session_scope::ProcessScoped for WorldUnavailable {}
 
 #[derive(Debug, Resource)]
 pub(crate) struct SessionController {
@@ -71,7 +82,7 @@ impl SessionController {
             client_random_id: None,
             client_id_load: None,
             transfer_hops_remaining: MAX_TRANSFER_CHAIN_HOPS,
-            kept_packs: crate::runtime::network::compiled_stacks(),
+            kept_packs: client_packs::resource_packs::compiled_stacks(),
         }
     }
 
@@ -105,6 +116,13 @@ impl SessionController {
             .is_some_and(|destination| destination.local_world)
     }
 
+    /// The id of the local world this connection selected.
+    pub(crate) fn local_world_id(&self) -> Option<&str> {
+        self.destination_identity()
+            .filter(|_| self.is_local_world())?
+            .strip_prefix(LOCAL_IDENTITY)
+    }
+
     /// Stable selected destination, kept independent from invites and transient session ids.
     pub(crate) fn destination_identity(&self) -> Option<&str> {
         self.slot.destination()?.identity.as_deref()
@@ -116,10 +134,6 @@ impl SessionController {
 
     pub(crate) fn status(&self) -> SessionStatus {
         self.slot.status()
-    }
-
-    fn publish(&self, menu: &mut MenuRuntime) {
-        menu.observe_session(self.status());
     }
 
     fn next_generation(&mut self) -> u64 {
@@ -141,7 +155,7 @@ impl SessionController {
     }
 
     /// Spends one automatic transfer-follow hop; `false` once the chain is exhausted.
-    fn consume_transfer_chain_hop(&mut self) -> bool {
+    pub(crate) fn consume_transfer_chain_hop(&mut self) -> bool {
         if self.transfer_hops_remaining == 0 {
             return false;
         }
@@ -178,6 +192,7 @@ impl SessionController {
             generation: self.generation,
             address: address.to_owned(),
             auth_cache: None,
+            requires_server_trust: false,
             local_world,
             stage,
         };
@@ -203,12 +218,13 @@ pub(crate) struct SessionResources<'w, 's> {
     state: crate::game_session::SessionWorld<'w, 's>,
     network: ResMut<'w, NetworkHandle<PackApplication>>,
     collisions: Option<Res<'w, client_interaction::movement::PhysicsCollisionRegistries>>,
+    world_unavailable: Option<ResMut<'w, WorldUnavailable>>,
     launcher: Option<Res<'w, LauncherCoreSlot>>,
     actor_artwork: Option<ResMut<'w, render_scene::ActorArtworkResource>>,
     #[cfg(test)]
     startup_actor_artwork: Option<Res<'w, StartupActorArtwork>>,
     block_entity_scene: Option<ResMut<'w, render_scene::BlockEntitySceneResource>>,
-    ui_catalog: Option<Res<'w, crate::runtime::network::PackUiCatalog>>,
+    ui_catalog: Option<Res<'w, client_packs::resource_packs::ui_catalog::PackUiCatalog>>,
     input: Option<Res<'w, client_state::SemanticInputSnapshot>>,
     far_terrain: Option<ResMut<'w, crate::far_terrain::FarTerrain>>,
     packet_mods: Option<Res<'w, crate::modding::packets::PacketMods>>,
@@ -221,10 +237,23 @@ pub(crate) struct SessionResources<'w, 's> {
 pub(crate) struct StartupActorArtwork(pub(crate) render_model::ActorArtworkPages);
 
 impl SessionResources<'_, '_> {
+    /// A connecting screen can be visible throughout a successful transfer.
+    fn publish(&mut self, menu: &mut MenuRuntime) {
+        menu.observe_session(self.controller.status());
+        if matches!(self.controller.slot, SessionSlot::Idle)
+            && menu.is_launcher()
+            && menu.is_visible()
+            && !menu.is_connecting()
+            && let Some(reload) = self.state.pack_reload.as_deref_mut()
+        {
+            reload.show_menu();
+        }
+    }
+
     /// Restores the startup actor and block-entity artwork, so the ended session's pack art
     /// (often GiBs of rasters) is freed instead of staying resident in the menu.
     fn restore_startup_artwork(&mut self) {
-        let startup = crate::runtime::network::startup_actor_artwork();
+        let startup = client_packs::entity_texture_reload::startup_actor_artwork();
         #[cfg(test)]
         let startup = self
             .startup_actor_artwork
@@ -239,7 +268,7 @@ impl SessionResources<'_, '_> {
         }
         if let (Some(scene), Some(startup)) = (
             self.block_entity_scene.as_mut(),
-            crate::runtime::network::block_entity_art::base(),
+            client_packs::block_entity_art::base(),
         ) {
             scene.0.install_prepared_assets(startup);
         }
@@ -310,13 +339,13 @@ pub(crate) fn drive_session(
     client_blob_cache: Res<BlobCache>,
     mut session: SessionResources,
 ) {
-    session.controller.publish(&mut menu);
+    session.publish(&mut menu);
     // A queued answer reaches its core before a decline below retires that core.
     if let Some(trust) = session.controller.slot.trust() {
         menu.sync_session_trust(trust);
     }
     drive_intents(&mut exits, &mut menu, &client_blob_cache, &mut session);
-    session.controller.publish(&mut menu);
+    session.publish(&mut menu);
     match session.controller.slot.trust() {
         Some(trust) => menu.sync_session_trust(trust),
         None => menu.forget_session_trust(),
@@ -368,12 +397,35 @@ fn drive_intents(
         leave.menu_ready();
         return;
     }
+    if let Some(unavailable) = &mut session.world_unavailable {
+        const NOTICE: &str = "Could not load world data. Check client.log for details. \
+            Reinstall with matching assets to join servers.";
+        if session.state.fatal_error.0.is_some() {
+            return;
+        }
+        if menu.is_connecting() {
+            bridge::join_profile::JoinProfile::current().finish("failed");
+            menu.cancel_join();
+            unavailable.notice_shown = false;
+        }
+        if !unavailable.notice_shown && menu.is_visible() && !menu.dialog_open() {
+            menu.show_notice(NOTICE);
+            unavailable.notice_shown = true;
+        }
+        if session.controller.status().connecting {
+            session.end(EndCause::Failed {
+                failure: NOTICE.into(),
+                remote_close: false,
+            });
+        }
+        return;
+    }
     if menu.is_connecting() && session.state.client_world.session.is_some() {
         session.controller.slot.enter_world();
         menu.show_world();
     }
     if let Some(intent) = menu.take_join_intent() {
-        // A user-initiated join always starts a fresh transfer chain.
+        // Reconnect resets the hop budget but preserves who chose the address.
         session.controller.begin_fresh_transfer_chain();
         attempt_connect(menu, session, cache, intent);
     }
@@ -400,7 +452,7 @@ pub(crate) fn recover_session_failure(
         failure: error,
         remote_close: false,
     });
-    session.controller.publish(&mut menu);
+    session.publish(&mut menu);
 }
 
 /// Consumes a latched server-transfer notice and performs the bounded
@@ -422,7 +474,7 @@ pub(crate) fn follow_server_transfer(
         return;
     };
     follow_transfer(&mut menu, &client_blob_cache, &mut session, notice);
-    session.controller.publish(&mut menu);
+    session.publish(&mut menu);
 }
 
 fn follow_transfer(
@@ -467,6 +519,7 @@ fn follow_transfer(
         JoinIntent {
             address: address.clone(),
             auth_cache,
+            requires_server_trust: true,
             local_world: false,
         },
     );

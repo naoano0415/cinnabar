@@ -18,6 +18,23 @@ use super::{
 };
 
 impl PlayerInventoryLedger {
+    /// The shared world FIFO position that opened this window, if admitted from the network.
+    #[must_use]
+    pub fn window_open_sequence(&self) -> Option<u64> {
+        self.storage.as_ref()?.open_sequence
+    }
+
+    /// Only an event that installs a new window generation sets its FIFO position.
+    pub(crate) fn apply_sequenced(&mut self, event: &InventoryEvent, sequence: u64) {
+        let previous = self.storage_generation();
+        self.apply(event);
+        if let Some(window) = &mut self.storage
+            && previous != Some(window.generation)
+        {
+            window.open_sequence = Some(sequence);
+        }
+    }
+
     pub fn apply(&mut self, event: &InventoryEvent) {
         self.personal_writes = 0;
         for update in event.slot_updates() {
@@ -376,7 +393,8 @@ impl PlayerInventoryLedger {
             self.note_unrouted_container();
             return;
         };
-        self.settle_open_request();
+        let cancelled = self.settle_open_request().cancelled
+            && self.controls.mount_target == Some(open.runtime_entity_id);
         if matches!(self.personal, Some(super::PersonalWindow::Open { .. })) {
             return;
         }
@@ -409,6 +427,9 @@ impl PlayerInventoryLedger {
         if let Some(protocol::OpenCells::Named { lengths, .. }) = kind.open_cells() {
             self.confirmed
                 .ensure_storage(lengths.iter().copied().min().unwrap_or(0));
+        }
+        if cancelled {
+            self.request_storage_close();
         }
     }
 
@@ -449,6 +470,7 @@ impl PlayerInventoryLedger {
             actor_unique_id,
             data: std::collections::BTreeMap::new(),
             generation,
+            open_sequence: None,
             identity: None,
             block_container: None,
             superseded_identity: None,

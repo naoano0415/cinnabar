@@ -3,6 +3,7 @@ mod face_overrides;
 #[cfg(test)]
 mod geometry_tests;
 mod hashed_ids;
+pub use hashed_ids::NetworkHashIndex;
 mod id_remap;
 mod overlay;
 mod server_defined_blocks;
@@ -158,7 +159,7 @@ pub struct RuntimeAssets {
     provenance: BlobProvenance,
     /// Sorted base visual ids whose face art a session overlay changed.
     retextured_visuals: Box<[u32]>,
-    /// Server texture-set maps of the applied block overlay, for the Enhanced renderer.
+    /// Server texture-set maps of the applied block overlay.
     server_enhanced: Option<std::sync::Arc<crate::texture::EnhancedTextureAssets>>,
     missing: AtomicU64,
 }

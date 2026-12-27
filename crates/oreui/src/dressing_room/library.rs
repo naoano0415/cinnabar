@@ -91,6 +91,35 @@ pub(super) fn toolbar(
     Ok(y)
 }
 
+/// Keeps feedback above the scrolling content, including after a failed import at the bottom.
+pub(super) fn message(
+    canvas: &mut Canvas<'_>,
+    view: &MenuView,
+    [left, top, right, bottom]: Bounds,
+) -> Result<f32, PaintError> {
+    let room = &view.dressing_room;
+    let Some(message) = room.message.as_deref().filter(|_| room.editor.is_none()) else {
+        return Ok(top);
+    };
+    let pad = canvas.r(1.2);
+    let width = (right - left - pad * 2.0).max(1.0);
+    let height = canvas.measure_height(message, width, CAPTION)?;
+    let gap = space(canvas, 4);
+    // A long provider error must leave room to scroll and retry.
+    let fits = top + height + pad * 2.0 + gap + canvas.r(4.0) <= bottom;
+    let height = if fits { height } else { canvas.r(CAPTION.line) };
+    let note = [left, top, right, top + height + pad * 2.0];
+    canvas.fill(note, theme::NEUTRAL80.fill)?;
+    canvas.frame(note, EDGE, theme::BORDER)?;
+    let at = [left + pad, top + pad];
+    if fits {
+        canvas.text(message, at, width, CAPTION, TEXT_DIMMER, false)?;
+    } else {
+        canvas.text_line(message, at, width, CAPTION, TEXT_DIMMER)?;
+    }
+    Ok(note[3] + gap)
+}
+
 pub(super) fn collection(
     canvas: &mut Canvas<'_>,
     view: &MenuView,
@@ -102,22 +131,6 @@ pub(super) fn collection(
     let [left, mut y, right, _] = b;
     let width = right - left;
     let cape_tab = view.dressing_room.section == DressingRoomSection::Capes;
-    if let Some(message) = &view.dressing_room.message {
-        let pad = canvas.r(1.2);
-        let height = canvas.measure_height(message, (width - pad * 2.0).max(1.0), CAPTION)?;
-        let note = [left, y, right, y + height + pad * 2.0];
-        canvas.fill(note, theme::NEUTRAL80.fill)?;
-        canvas.frame(note, EDGE, theme::BORDER)?;
-        canvas.text(
-            message,
-            [left + pad, y + pad],
-            width - pad * 2.0,
-            CAPTION,
-            TEXT_DIMMER,
-            false,
-        )?;
-        y = note[3] + space(canvas, 4);
-    }
     if view.dressing_room.section == DressingRoomSection::Cosmetics {
         let end = super::hats::collection(canvas, view, [left, y, right, b[3]], viewport, preview)?;
         canvas.end_entrance(entrance, [viewport[2], viewport[3]])?;
@@ -233,9 +246,17 @@ pub(super) fn collection(
                 .filter(|(_, entry)| entry.imported == imported)
             {
                 let cell = cell(left, y, cell_width, cell_height, gap, columns, slot);
-                if cell[1] < viewport[3] && cell[3] > viewport[1] {
-                    preview.visible_capes.push(index);
+                slot += 1;
+                if scrolled_off(
+                    canvas,
+                    view,
+                    cell,
+                    viewport,
+                    Action::SelectCape(Some(index)),
+                )? {
+                    continue;
                 }
+                preview.visible_capes.push(index);
                 card(
                     canvas,
                     view,
@@ -246,7 +267,6 @@ pub(super) fn collection(
                     view.dressing_room.selected_cape == Some(index),
                     Action::SelectCape(Some(index)),
                 )?;
-                slot += 1;
             }
         } else {
             for (index, entry) in view
@@ -257,9 +277,11 @@ pub(super) fn collection(
                 .filter(|(_, entry)| entry.imported == imported)
             {
                 let cell = cell(left, y, cell_width, cell_height, gap, columns, slot);
-                if cell[1] < viewport[3] && cell[3] > viewport[1] {
-                    preview.visible_skins.push(index);
+                slot += 1;
+                if scrolled_off(canvas, view, cell, viewport, Action::Select(index))? {
+                    continue;
                 }
+                preview.visible_skins.push(index);
                 card(
                     canvas,
                     view,
@@ -274,7 +296,6 @@ pub(super) fn collection(
                     view.dressing_room.selected == Some(index),
                     Action::Select(index),
                 )?;
-                slot += 1;
             }
         }
         y += slot.div_ceil(columns) as f32 * (cell_height + gap) + canvas.r(2.4);
@@ -295,6 +316,21 @@ fn cell(
     let x = left + (width + gap) * (slot % columns) as f32;
     let y = top + (height + gap) * (slot / columns) as f32;
     [x, y, x + width, y + height]
+}
+
+/// Whether a card is outside the viewport; it then only keeps its focus target, so keys reveal it.
+fn scrolled_off(
+    canvas: &mut Canvas<'_>,
+    view: &MenuView,
+    b: Bounds,
+    viewport: Bounds,
+    action: Action,
+) -> Result<bool, PaintError> {
+    let outside = b[1] >= viewport[3] || b[3] <= viewport[1];
+    if outside && enabled(view) {
+        canvas.focus_target(command(action), b)?;
+    }
+    Ok(outside)
 }
 
 fn empty(

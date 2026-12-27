@@ -5,14 +5,11 @@ use std::{
 };
 
 use assets::carriers::{
-    self, AUDIO, AUDIO_PCM, BLOCK_PHYSICS, CARRIERS, Carrier, FONT, HUD, ICON, Input, Sources,
-    WEATHER, WORLD,
+    self, AUDIO, BLOCK_PHYSICS, CARRIERS, Carrier, FONT, HUD, ICON, Input, Sources, WEATHER, WORLD,
 };
 
 use super::{Command, Queue, Reporter, command, execute, take_ready};
-use crate::prepare_plan::{
-    Context, Entry, Plan, Scope, Stamp, kit_files, plan, read_stamp, write_stamp,
-};
+use crate::prepare_plan::{Context, Entry, Plan, Stamp, kit_files, plan, read_stamp, write_stamp};
 
 const COMPILER: &str = "compiler-a";
 
@@ -73,11 +70,7 @@ fn context(root: &Path) -> Context {
 
 fn plan_for(root: &Path, compiler: &str, only: &[String]) -> Plan {
     let context = context(root);
-    let scope = Scope {
-        installed_only: false,
-        only,
-    };
-    plan(&context, compiler, &scope, &read_stamp(&context.out)).unwrap()
+    plan(&context, compiler, only, &read_stamp(&context.out)).unwrap()
 }
 
 fn stale(root: &Path, compiler: &str) -> Vec<&'static str> {
@@ -104,6 +97,7 @@ fn build_all(root: &Path) {
             Entry {
                 fingerprint: plan.fingerprints[carrier.name].clone(),
                 failed: false,
+                java_font_missing: false,
             },
         );
     }
@@ -211,27 +205,10 @@ fn only_selects_a_carrier_and_what_it_reads() {
     let names: Vec<_> = selected.iter().map(|carrier| carrier.name).collect();
     assert_eq!(names, [WORLD.name, ICON.name]);
     let context = context(dir.path());
-    let scope = Scope {
-        installed_only: false,
-        only: &["nope".to_owned()],
-    };
-    let error = plan(&context, COMPILER, &scope, &Stamp::default())
+    let error = plan(&context, COMPILER, &["nope".to_owned()], &Stamp::default())
         .err()
         .unwrap();
     assert!(error.to_string().contains("unknown carrier 'nope'"));
-}
-
-#[test]
-fn kit_runs_skip_development_only_carriers() {
-    let dir = checkout();
-    let context = context(dir.path());
-    let scope = Scope {
-        installed_only: true,
-        only: &[],
-    };
-    let plan = plan(&context, COMPILER, &scope, &Stamp::default()).unwrap();
-    assert!(plan.selected.iter().all(|carrier| carrier.installed));
-    assert!(!plan.selected.iter().any(|c| c.name == AUDIO_PCM.name));
 }
 
 fn queue(jobs: &[&'static Carrier], finished: &[(&Carrier, bool)]) -> Queue {
@@ -268,15 +245,8 @@ fn every_recipe_reads_the_outputs_the_table_names() {
     let dir = checkout();
     let context = context(dir.path());
     for carrier in CARRIERS {
-        let command = command(carrier, &context).unwrap();
-        match command {
-            Command::IconAssets { block_assets, .. } => {
-                assert_eq!(block_assets, Some(context.out.join(WORLD.output)));
-            }
-            Command::AudioPcmAssets { catalog, .. } => {
-                assert_eq!(catalog, context.out.join(AUDIO.output));
-            }
-            _ => {}
+        if let Command::IconAssets { block_assets, .. } = command(carrier, &context).unwrap() {
+            assert_eq!(block_assets, Some(context.out.join(WORLD.output)));
         }
     }
 }
@@ -309,12 +279,7 @@ fn world_recipe_passes_only_its_registries() {
 
 fn run(root: &Path, only: &str) -> (Result<(), String>, Stamp) {
     let context = context(root);
-    let only = [only.to_owned()];
-    let scope = Scope {
-        installed_only: false,
-        only: &only,
-    };
-    let plan = plan(&context, COMPILER, &scope, &Stamp::default()).unwrap();
+    let plan = plan(&context, COMPILER, &[only.to_owned()], &Stamp::default()).unwrap();
     fs::create_dir_all(&context.out).unwrap();
     let result = execute(
         &context,
@@ -557,11 +522,6 @@ fn stage_kit(kit: &Path) {
     }
 }
 
-const INSTALLED: Scope = Scope {
-    installed_only: true,
-    only: &[],
-};
-
 #[test]
 fn the_packaged_kit_list_names_every_file_a_kit_run_reads() {
     let derived = kit_files(&Sources::Checkout(repository())).unwrap();
@@ -613,7 +573,7 @@ fn a_kit_staged_from_the_packaged_list_plans_and_builds_without_the_checkout() {
     let workspace = dir.path().join("workspace");
     let out = dir.path().join("out");
     let context = Context::new(Sources::Kit(kit.clone()), workspace.clone(), out, None).unwrap();
-    let planned = plan(&context, COMPILER, &INSTALLED, &Stamp::default()).unwrap();
+    let planned = plan(&context, COMPILER, &[], &Stamp::default()).unwrap();
     let checkout = Context::new(
         Sources::Checkout(repository()),
         workspace,
@@ -621,7 +581,7 @@ fn a_kit_staged_from_the_packaged_list_plans_and_builds_without_the_checkout() {
         None,
     )
     .unwrap();
-    let from_checkout = plan(&checkout, COMPILER, &INSTALLED, &Stamp::default()).unwrap();
+    let from_checkout = plan(&checkout, COMPILER, &[], &Stamp::default()).unwrap();
     assert_eq!(planned.fingerprints, from_checkout.fingerprints);
     for carrier in &planned.selected {
         command(carrier, &context).unwrap_or_else(|error| panic!("{}: {error}", carrier.name));
@@ -638,11 +598,7 @@ fn a_kit_staged_from_the_packaged_list_plans_and_builds_without_the_checkout() {
         .map(|carrier| carrier.name.to_owned())
         .collect();
     assert!(pack_free.iter().any(|name| name == BLOCK_PHYSICS.name));
-    let scope = Scope {
-        installed_only: true,
-        only: &pack_free,
-    };
-    let planned = plan(&context, COMPILER, &scope, &Stamp::default()).unwrap();
+    let planned = plan(&context, COMPILER, &pack_free, &Stamp::default()).unwrap();
     fs::create_dir_all(&context.out).unwrap();
     execute(
         &context,
@@ -682,7 +638,7 @@ fn a_kit_staged_from_the_packaged_list_prepares_every_required_carrier_from_the_
     let kit = dir.path().join("kit");
     stage_kit(&kit);
     let context = Context::new(Sources::Kit(kit), repository(), out, None).unwrap();
-    let planned = plan(&context, COMPILER, &INSTALLED, &Stamp::default()).unwrap();
+    let planned = plan(&context, COMPILER, &[], &Stamp::default()).unwrap();
     fs::create_dir_all(&context.out).unwrap();
     execute(
         &context,
@@ -693,4 +649,142 @@ fn a_kit_staged_from_the_packaged_list_prepares_every_required_carrier_from_the_
     )
     .unwrap();
     assert!(carriers::required_present(&context.out));
+}
+
+/// One original bitmap suffices to exercise the same admission path as a verified cache.
+fn cached_font() -> assets::java_font::Files {
+    let mut image = image::RgbaImage::new(8, 8);
+    image.put_pixel(1, 2, image::Rgba([255; 4]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    assets::java_font::Files {
+        providers: br#"{"providers":[{"type":"bitmap","file":"minecraft:font/test.png","ascent":7,"chars":["A"]}]}"#.to_vec(),
+        sheets: [("minecraft:font/test.png".to_owned(), png.into_inner())].into(),
+    }
+}
+
+#[test]
+fn java_font_is_only_fetched_by_consented_builds_and_an_offline_fallback_stays_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let kit = dir.path().join("kit");
+    stage_kit(&kit);
+    let out = dir.path().join("out");
+    let only = [FONT.name.to_owned()];
+    let options = |check, accept_eula| super::Options {
+        root: dir.path().to_owned(),
+        workspace: None,
+        kit: Some(kit.clone()),
+        out: Some(out.clone()),
+        only: only.to_vec(),
+        check,
+        accept_eula,
+        json: true,
+        clouds_override: None,
+        jobs: Some(1),
+        lifeline: false,
+    };
+    for (check, consent) in [(true, true), (true, false), (false, false)] {
+        super::prepare_with(options(check, consent), |_| panic!("unexpected download")).unwrap();
+        assert_eq!(out.exists(), !check);
+    }
+    let context = Context::new(
+        Sources::Kit(kit.clone()),
+        dir.path().into(),
+        out.clone(),
+        None,
+    )
+    .unwrap();
+    let stamp = read_stamp(&out);
+    assert!(stamp.carriers[FONT.name].java_font_missing);
+    assert!(!stamp.carriers[FONT.name].failed);
+    let offline = plan(&context, super::COMPILER, &only, &stamp).unwrap();
+    assert!(offline.stale.is_empty() && offline.needs_java_font());
+    let manifest = assets::canonical_source_manifest_sha256(FONT.font_face.unwrap().manifest);
+    let catalog = || {
+        assets::RuntimeFontCatalog::decode(&fs::read(out.join(FONT.output)).unwrap(), manifest)
+            .unwrap()
+    };
+    assert!(
+        catalog()
+            .pages()
+            .iter()
+            .all(|page| page.source_path.starts_with("font/provider-"))
+    );
+
+    let attempted = std::cell::Cell::new(false);
+    super::prepare_with(options(false, true), |_| {
+        attempted.set(true);
+        Err("offline".into())
+    })
+    .unwrap();
+    assert!(attempted.get());
+    assert_eq!(read_stamp(&out).carriers, stamp.carriers);
+    let upgraded =
+        crate::prepare_plan::plan_with_cache(&context, super::COMPILER, &only, &stamp, || {
+            Ok(cached_font())
+        })
+        .unwrap();
+    assert_eq!(upgraded.stale.len(), 1);
+    assert_eq!(upgraded.stale[0].name, FONT.name);
+    execute(
+        &context,
+        &upgraded,
+        stamp,
+        &Reporter { json: true },
+        Some(1),
+    )
+    .unwrap();
+    let ready = read_stamp(&out);
+    assert!(!ready.carriers[FONT.name].java_font_missing);
+    assert!(catalog().pages()[0].source_path.starts_with("font/java-"));
+    let after_eviction = plan(&context, super::COMPILER, &only, &ready).unwrap();
+    assert!(after_eviction.stale.is_empty() && !after_eviction.needs_java_font());
+    super::prepare_with(options(false, true), |_| panic!("refetch after eviction")).unwrap();
+}
+
+#[test]
+fn corrupt_java_data_builds_the_full_outline_carrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = Context::new(
+        Sources::Checkout(repository()),
+        dir.path().into(),
+        dir.path().join("out"),
+        None,
+    )
+    .unwrap();
+    let planned = crate::prepare_plan::plan_with_cache(
+        &context,
+        COMPILER,
+        &[FONT.name.to_owned()],
+        &Stamp::default(),
+        || {
+            let mut files = cached_font();
+            files.sheets.values_mut().next().unwrap().clear();
+            Ok(files)
+        },
+    )
+    .unwrap();
+    fs::create_dir_all(&context.out).unwrap();
+    execute(
+        &context,
+        &planned,
+        Stamp::default(),
+        &Reporter { json: true },
+        Some(1),
+    )
+    .unwrap();
+    let stamp = read_stamp(&context.out);
+    assert!(stamp.carriers[FONT.name].java_font_missing && !stamp.carriers[FONT.name].failed);
+    let manifest = assets::canonical_source_manifest_sha256(FONT.font_face.unwrap().manifest);
+    let font = assets::RuntimeFontCatalog::decode(
+        &fs::read(context.out.join(FONT.output)).unwrap(),
+        manifest,
+    )
+    .unwrap();
+    assert!(font.draws('A') && font.draws('世'));
+    assert!(
+        font.pages()
+            .iter()
+            .all(|page| page.source_path.starts_with("font/provider-"))
+    );
 }

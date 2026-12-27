@@ -21,7 +21,8 @@ const (
 	GameModeCreative  = bridgecontract.GameModeCreative
 	GameModeAdventure = bridgecontract.GameModeAdventure
 
-	BackendBDS = bridgecontract.BackendBds // Bedrock Dedicated Server: vanilla worldgen and mobs
+	BackendBDS     = bridgecontract.BackendBds     // Bedrock Dedicated Server: vanilla worldgen and mobs
+	BackendUnastar = bridgecontract.BackendUnastar // host process bound to loopback, never a container
 )
 
 // State is the lifecycle of the launcher's open world.
@@ -63,7 +64,7 @@ func (s Status) Validate() error {
 			return fmt.Errorf("%w: a running world needs a target", ErrInvalid)
 		}
 		switch s.Target.Transport {
-		case TransportRakNet, TransportNetherNetHTTP, TransportNetherNetLAN:
+		case TransportNetherNetHTTP, TransportNetherNetLAN:
 		default:
 			return fmt.Errorf("%w: unknown transport %q", ErrInvalid, s.Target.Transport)
 		}

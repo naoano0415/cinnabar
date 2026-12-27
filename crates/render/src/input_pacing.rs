@@ -201,15 +201,19 @@ struct History {
 }
 
 impl History {
-    /// Starts over from `sample` when it is under half or over double the median, so stale
-    /// history never outlives a step change.
+    /// One stall must not restart warm-up after every wait. Drop slow estimates immediately
+    /// on a speedup so they cannot hold input past the new, shorter frames.
     fn record(&mut self, sample: Duration) {
-        if self
-            .quantile(MEDIAN)
-            .is_some_and(|median| sample * 2 < median || sample > median * 2)
-        {
-            self.len = 0;
-            self.next = 0;
+        if let Some(median) = self.quantile(MEDIAN) {
+            let previous = self.samples[(self.next + HISTORY - 1) % HISTORY];
+            let slower = sample.min(previous) > median * 2;
+            if slower || sample * 2 < median {
+                self.len = 0;
+                self.next = 0;
+                if slower {
+                    self.push(previous);
+                }
+            }
         }
         self.push(sample);
     }
@@ -457,6 +461,21 @@ impl InputPacer {
         };
         let profiler = main.get_resource::<RuntimeStageProfiler>().cloned();
         if let Some(profiler) = &profiler {
+            if profiler.enabled()
+                && let Some(mut timing) = main.get_resource_mut::<ExtractTiming>()
+                && let Some((start, end)) = timing.0.take()
+            {
+                profiler.record(
+                    RuntimeStage::RenderHandoffWait,
+                    ready,
+                    start.saturating_duration_since(ready),
+                );
+                profiler.record(
+                    RuntimeStage::RenderExtract,
+                    start,
+                    end.saturating_duration_since(start),
+                );
+            }
             profiler.record(
                 RuntimeStage::RenderHandoff,
                 ready,
@@ -612,7 +631,41 @@ impl Plugin for InputPacingPlugin {
             track_feeding_work(render_app.world_mut());
         }
     }
+
+    // The stage profiler is installed after the pacing plugin is built.
+    fn finish(&self, app: &mut App) {
+        let Some(profiler) = app
+            .world()
+            .get_resource::<RuntimeStageProfiler>()
+            .filter(|profiler| profiler.enabled())
+            .cloned()
+        else {
+            return;
+        };
+        if app.get_sub_app(RenderExtractApp).is_none() {
+            return;
+        }
+        let clock = app.world().resource::<InputPacer>().clock.clone();
+        let Some(render) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        let Some(mut extract) = render.take_extract() else {
+            return;
+        };
+        render.set_extract(move |main, render| {
+            let start = clock.now();
+            // The ExtractCommands span starts before extracted resources are applied.
+            render.insert_resource(profiler.for_frame());
+            extract(main, render);
+            main.resource_mut::<ExtractTiming>().0 = Some((start, clock.now()));
+        });
+        app.init_resource::<ExtractTiming>();
+    }
 }
+
+/// Bevy invokes the inner extract only after the render world is back on the main thread.
+#[derive(Resource, Default)]
+struct ExtractTiming(Option<(Instant, Instant)>);
 
 /// Ends each frame's feeding work once the frame is submitted, before its poll waits on the GPU.
 #[cfg(any(target_os = "macos", target_os = "windows", test))]

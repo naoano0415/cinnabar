@@ -6,10 +6,8 @@ use render_model::java_animation::{
     self as java, JavaHand, JavaHeldItem, JavaItemMesh, is_java_sword,
 };
 
-use {
-    super::*,
-    render_model::equipment::{ItemDisplay, attach_to_bone},
-};
+use super::*;
+use render_model::equipment::ItemDisplay;
 
 const BOW: &str = assets::facts::VanillaItem::Bow.identifier();
 
@@ -64,12 +62,6 @@ impl EquipmentRuntime {
         let Some(arm) = bones.right_arm else {
             return false;
         };
-        let (Some(previous), Some(current)) = (
-            body.input.previous_bones.get(arm),
-            body.input.current_bones.get(arm),
-        ) else {
-            return false;
-        };
         let Some((mesh, location, block, span)) = (if icon_only {
             self.held_icon_mesh(item)
                 .map(|(mesh, location, span)| (mesh, location, false, span))
@@ -81,16 +73,9 @@ impl EquipmentRuntime {
         // The arm frame, not the hand bone, which vanilla animations still turn.
         let mut display = third_person_display(item, block, grip);
         display.scale *= scale;
-        let (Some(previous), Some(current)) = (
-            attach_to_bone(*previous, display),
-            attach_to_bone(*current, display),
-        ) else {
+        let Some(poses) = self.poses.held_poses(body, LAYER_MAIN_HAND, arm, display) else {
             return false;
         };
-        let poses = self
-            .poses
-            .memo
-            .share(body, LAYER_MAIN_HAND, [&[previous], &[current]]);
         layers.push(super::push::held_glint(
             layer_presentation(body, LAYER_MAIN_HAND, mesh, poses, location, 0),
             item,
@@ -134,6 +119,8 @@ impl EquipmentRuntime {
             camera_space: true,
             alpha_mode: self.first_person_alpha_mode(item, block),
             emitted_light: 0,
+            overlays: Vec::new(),
+            pack_model: false,
             java_camera: camera.is_finite().then_some(camera),
             java_normal_axis: bevy::math::Vec3::Z,
         })
@@ -164,6 +151,8 @@ impl EquipmentRuntime {
             camera_space: true,
             alpha_mode: self.first_person_alpha_mode(item, false),
             emitted_light: 0,
+            overlays: Vec::new(),
+            pack_model: false,
             java_camera: camera.is_finite().then_some(camera),
             java_normal_axis: bevy::math::Vec3::Z,
         })

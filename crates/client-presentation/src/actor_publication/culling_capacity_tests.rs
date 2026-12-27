@@ -288,7 +288,7 @@ fn input() -> ActorFrameInput {
         hide_hand: true,
         custom_emote: None,
         remote_emotes: Vec::new(),
-        remote_hats: Vec::new(),
+        remote_hats: Default::default(),
     }
 }
 
@@ -349,7 +349,7 @@ impl Caches {
         self.skin_rigs.begin_frame();
         let mut geometries = Vec::new();
         let input = ActorFrameInput {
-            remote_hats: self.remote_hats.clone(),
+            remote_hats: self.remote_hats.iter().copied().collect(),
             remote_emotes: self.remote_emotes.clone(),
             ..input()
         };
@@ -845,15 +845,66 @@ fn remote_body_batches_keep_serial_order_layers_and_budget() {
     }
 }
 
-/// Mobs standing among players leave their poses in one shared sample unless a mob's own admission
-/// spends the frame budget. Either way bodies publish nearest first and spend as in serial order.
+/// No player needs to open the queue for mobs that choose a model during admission.
+#[test]
+fn mob_only_admission_batches_geometry_choices_in_distance_order() {
+    let (assets, artwork) = catalog(
+        Some("query.frame_alpha < 0.75"),
+        true,
+        "query.frame_alpha > 0.75 ? Geometry.wide : Geometry.default",
+    );
+    let world = || {
+        let mut stream = new_stream(&assets, 100);
+        for id in 1..=24 {
+            let mob = spawn(
+                id,
+                ActorKind::Entity {
+                    identifier: "minecraft:creeper".into(),
+                },
+                [0.0, 0.0, -30.0 + id as f32],
+            );
+            stream
+                .submit(id, WorldEvent::Actor(ActorEvent::Spawn(mob)))
+                .unwrap();
+        }
+        stream.advance_actor_interpolation_frame(3);
+        stream
+    };
+    let (serial, batched) = (world(), world());
+    let mut expected = serial.authority().actor_render_frame(0.5);
+    let ids: Vec<_> = (1..=24).rev().collect();
+    for &id in &ids {
+        expected.layers_with_skin(id);
+    }
+    let before = bodies::PLAYER_SAMPLES.get();
+    let (mut sampled, _) = Caches::default().sample(&batched, &artwork, 0.5);
+    assert_eq!(bodies::PLAYER_SAMPLES.get() - before, 1);
+    assert_eq!(
+        sampled
+            .remotes
+            .iter()
+            .map(|body| body.submission.input.identity.runtime_id)
+            .collect::<Vec<_>>(),
+        ids
+    );
+    let frame = sampled.render_frame.as_mut().unwrap();
+    assert_eq!(frame.remaining_ops(), expected.remaining_ops());
+    for id in ids {
+        assert_eq!(
+            frame.layers_with_skin(id).unwrap().render,
+            expected.layers_with_skin(id).unwrap().render
+        );
+    }
+}
+
+/// A mob's geometry choice shares the ordered batch and spends the same budget as serial sampling.
 #[test]
 fn mobs_between_players_keep_one_pose_sample_in_admission_order() {
     const PLAYERS: u64 = 12;
     const MOB: u64 = 100;
     let fixed = "Geometry.default";
     let chosen = "query.frame_alpha > 0.75 ? Geometry.wide : Geometry.default";
-    for (choice, samples) in [(fixed, 1), (chosen, PLAYERS as u32)] {
+    for choice in [fixed, chosen] {
         let (assets, artwork) = catalog(Some("query.frame_alpha < 0.75"), true, choice);
         // Distance alternates a player with a mob one block behind.
         let depth = |id: u64| -4.0 - id as f32 * 2.0;
@@ -889,7 +940,7 @@ fn mobs_between_players_keep_one_pose_sample_in_admission_order() {
         }
         let before = bodies::PLAYER_SAMPLES.get();
         let (sampled, _) = Caches::default().sample(&batched, &artwork, 0.5);
-        assert_eq!(bodies::PLAYER_SAMPLES.get() - before, samples, "{choice}");
+        assert_eq!(bodies::PLAYER_SAMPLES.get() - before, 1, "{choice}");
         let drawn: Vec<_> = sampled
             .remotes
             .iter()
@@ -923,5 +974,50 @@ fn translated_coverage_prepares_remote_sources_outside_the_live_view_or_behind_t
         let sampled = caches.sample(&stream, &artwork, 0.5).0;
         assert_eq!(sampled.remotes.len(), 1, "source at {feet:?}");
         assert_eq!(sampled.mask_only_runtime_ids, [1]);
+    }
+}
+
+/// The early box includes an inactive wide model and can still reject the whole player.
+#[test]
+fn players_use_the_full_controller_union_before_sampling() {
+    let (assets, _) = catalog(
+        None,
+        true,
+        "query.frame_alpha > 0.75 ? Geometry.wide : Geometry.default",
+    );
+    for custom in [false, true] {
+        let stream = player_world(&assets, 0, |id| skin(id, custom), [8.0, 0.0, -5.0]);
+        let authority = stream.authority();
+        let rig = authority.actor_rig(1).unwrap();
+        let actor = authority.actor(1).unwrap();
+        let mut frame = authority.actor_render_frame(0.5);
+        let mut measured = false;
+        assert!(crate::presentation::actors::rig_may_be_visible(
+            &rig,
+            actor,
+            0.5,
+            Some(view()),
+            Some(&mut frame),
+            |low, high| {
+                measured = true;
+                assert!(low[0] < 0.0 && high[0] > 8.0);
+                false
+            }
+        ));
+        assert!(measured);
+        assert_eq!(frame.body_sample_count(), 0);
+
+        let stream = player_world(&assets, 0, |id| skin(id, custom), OFFSCREEN_FEET);
+        let authority = stream.authority();
+        let mut frame = authority.actor_render_frame(0.5);
+        assert!(!crate::presentation::actors::rig_may_be_visible(
+            &authority.actor_rig(1).unwrap(),
+            authority.actor(1).unwrap(),
+            0.5,
+            Some(view()),
+            Some(&mut frame),
+            |_, _| false
+        ));
+        assert_eq!(frame.body_sample_count(), 0);
     }
 }

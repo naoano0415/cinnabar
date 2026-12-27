@@ -1,5 +1,4 @@
-//! Source-owned retirement. Cancellation NEVER releases a submitted reservation.
-use assets::RuntimeAudioPcm;
+//! The default hardware output, a recording, or a pull-driven test mixer.
 #[cfg(not(target_arch = "wasm32"))]
 use native::{Opening, Output, open_default_output, open_on_owner_thread};
 use rodio::Source;
@@ -13,157 +12,30 @@ use browser::Output;
 use std::sync::mpsc::TryRecvError;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use std::sync::mpsc::{self, Sender};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, Ordering},
 };
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
 mod priority;
 
-pub(super) const VOICE_LIMIT: usize = 16;
+use crate::audio::voice::{VoiceShared, VoiceSource, observe_voices};
+
+mod mixer;
+pub use mixer::CaptureMixer;
+use mixer::{MixerInput, Route, mixer};
+
 /// Captured audio is interleaved stereo.
 pub const CAPTURE_CHANNELS: u16 = 2;
-/// Pull-driven mix of everything played while capturing.
-pub type CaptureMixer = rodio::dynamic_mixer::DynamicMixer<f32>;
-
-pub(super) struct PermitPool {
-    slots: [AtomicU64; VOICE_LIMIT],
-}
-impl Default for PermitPool {
-    fn default() -> Self {
-        Self {
-            slots: std::array::from_fn(|_| AtomicU64::new(0)),
-        }
-    }
-}
-impl PermitPool {
-    pub fn acquire(self: &Arc<Self>) -> Option<Permit> {
-        for (slot, state) in self.slots.iter().enumerate() {
-            let old = state.load(Ordering::Acquire);
-            if old & 1 == 0
-                && old.checked_add(2).is_some()
-                && state
-                    .compare_exchange(old, old + 1, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                return Some(Permit {
-                    pool: Arc::clone(self),
-                    slot,
-                    token: old + 1,
-                });
-            }
-        }
-        None
-    }
-    pub fn retired(&self, slot: usize, token: u64) -> bool {
-        self.slots[slot].load(Ordering::Acquire) != token
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn occupied(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|value| value.load(Ordering::Acquire) & 1 != 0)
-            .count()
-    }
-}
-pub(super) struct Permit {
-    pool: Arc<PermitPool>,
-    slot: usize,
-    token: u64,
-}
-impl Drop for Permit {
-    fn drop(&mut self) {
-        let _ = self.pool.slots[self.slot].compare_exchange(
-            self.token,
-            self.token + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
-}
-pub(super) struct VoiceControl {
-    pub cancel: Arc<AtomicBool>,
-    pub slot: usize,
-    pub token: u64,
-}
-impl VoiceControl {
-    pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
-    }
-}
-/// No Clone: the lease belongs to exactly one actual backend source.
-pub(super) struct CancelablePcm {
-    samples: Arc<[i16]>,
-    channels: u16,
-    rate: u32,
-    frames: u32,
-    offset: usize,
-    cancel: Arc<AtomicBool>,
-    _permit: Permit,
-}
-impl CancelablePcm {
-    pub fn prepare(
-        sample: &RuntimeAudioPcm,
-        pool: &Arc<PermitPool>,
-    ) -> Option<(Self, VoiceControl)> {
-        let permit = pool.acquire()?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let control = VoiceControl {
-            cancel: Arc::clone(&cancel),
-            slot: permit.slot,
-            token: permit.token,
-        };
-        Some((
-            Self {
-                samples: sample.shared_samples(),
-                channels: u16::from(sample.channels()),
-                rate: sample.sample_rate(),
-                frames: sample.frames(),
-                offset: 0,
-                cancel,
-                _permit: permit,
-            },
-            control,
-        ))
-    }
-}
-impl Iterator for CancelablePcm {
-    type Item = i16;
-    fn next(&mut self) -> Option<i16> {
-        if self.cancel.load(Ordering::Acquire) {
-            return None;
-        }
-        let value = *self.samples.get(self.offset)?;
-        self.offset += 1;
-        Some(value)
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(self.samples.len() - self.offset))
-    }
-}
-impl Source for CancelablePcm {
-    fn current_frame_len(&self) -> Option<usize> {
-        Some(self.samples.len() - self.offset)
-    }
-    fn channels(&self) -> u16 {
-        self.channels
-    }
-    fn sample_rate(&self) -> u32 {
-        self.rate
-    }
-    fn total_duration(&self) -> Option<Duration> {
-        Some(Duration::from_secs_f64(
-            f64::from(self.frames) / f64::from(self.rate),
-        ))
-    }
-}
 
 const MIXER_RATE: u32 = crate::audio::OUTPUT_RATE;
+
+struct CaptureOutput {
+    controller: Arc<MixerInput>,
+    owner: Arc<()>,
+}
 
 /// Main-thread access to the default output, capture or an in-memory test mixer.
 pub struct AudioDevice {
@@ -173,9 +45,10 @@ pub struct AudioDevice {
     output: Option<Output>,
     sample_rate: u32,
     /// While set, new sources mix into a recording instead of the device.
-    capture: Option<Arc<rodio::dynamic_mixer::DynamicMixerController<f32>>>,
+    capture: Option<CaptureOutput>,
+    capture_active: Arc<AtomicBool>,
     #[cfg(any(test, feature = "test-support"))]
-    test_output: Option<Arc<rodio::dynamic_mixer::DynamicMixerController<f32>>>,
+    test_output: Option<Arc<MixerInput>>,
 }
 impl AudioDevice {
     pub fn disabled() -> Self {
@@ -185,6 +58,7 @@ impl AudioDevice {
             output: None,
             sample_rate: MIXER_RATE,
             capture: None,
+            capture_active: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_output: None,
         }
@@ -199,7 +73,7 @@ impl AudioDevice {
             },
             Err(error) => {
                 bevy::log::warn!(
-                    "named audio disabled: audio output thread failed to start: {error}"
+                    "sound output disabled: audio output thread failed to start: {error}"
                 );
                 Self::disabled()
             }
@@ -311,8 +185,8 @@ impl AudioDevice {
     }
     /// Only replaces hardware transport; admission and source ownership are real.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn memory_mixer() -> (Self, rodio::dynamic_mixer::DynamicMixer<f32>) {
-        let (controller, mixer) = rodio::dynamic_mixer::mixer::<f32>(2, MIXER_RATE);
+    pub fn memory_mixer() -> (Self, CaptureMixer) {
+        let (controller, mixer) = mixer(CAPTURE_CHANNELS, MIXER_RATE);
         (
             Self {
                 test_output: Some(controller),
@@ -321,57 +195,114 @@ impl AudioDevice {
             mixer,
         )
     }
-    /// Diverts every later source into the returned stereo mixer at
+    /// Diverts new sources into the returned stereo mixer at
     /// [`crate::audio::OUTPUT_RATE`], which the caller pulls at its own pace, until
-    /// [`Self::stop_capture`]; sources already playing stay on the device.
+    /// [`Self::stop_capture`]. Voices bound for hardware keep their destination.
     pub fn start_capture(&mut self) -> CaptureMixer {
-        let (controller, mixer) =
-            rodio::dynamic_mixer::mixer::<f32>(CAPTURE_CHANNELS, crate::audio::OUTPUT_RATE);
-        self.capture = Some(controller);
+        let (controller, mixer) = mixer(CAPTURE_CHANNELS, MIXER_RATE);
+        self.capture = Some(CaptureOutput {
+            controller,
+            owner: Arc::new(()),
+        });
+        self.capture_active.store(true, Ordering::Relaxed);
         mixer
     }
+    /// Whether new sounds are routed to a recording.
+    pub(crate) fn is_capturing(&self) -> bool {
+        self.capture.is_some()
+    }
+    /// Lets the engine observe route changes while the selected device exists.
+    pub(crate) fn capture_status(&self) -> Weak<AtomicBool> {
+        Arc::downgrade(&self.capture_active)
+    }
+    /// Stops routing new sources to the returned mixer, which the caller can continue to pull.
     pub fn stop_capture(&mut self) {
         self.capture = None;
+        self.capture_active.store(false, Ordering::Relaxed);
     }
-    /// Plays an already-stereo f32 source; false when the device is unavailable or rejects it.
+    /// Submits unrouted voices to the active recording, if there is one.
+    pub(crate) fn submit_capture_voices(&self, staged: &mut Vec<VoiceSource>) -> bool {
+        let Some(capture) = &self.capture else {
+            return false;
+        };
+        for source in staged.drain(..) {
+            let voice = Arc::clone(source.shared());
+            capture
+                .controller
+                .submit(source, &[voice], Route::Capture(&capture.owner));
+        }
+        true
+    }
+
+    /// Leaves excess hardware voices staged until the hardware mixer releases submitted sources.
+    pub(crate) fn submit_hardware_voices(&mut self, staged: &mut Vec<VoiceSource>) -> bool {
+        if staged.is_empty() {
+            return true;
+        }
+        let Some(output) = self.hardware_input() else {
+            return false;
+        };
+        let count = staged.len().min(output.free());
+        for source in staged.drain(..count) {
+            let voice = Arc::clone(source.shared());
+            output.submit(source, &[voice], Route::Hardware);
+        }
+        true
+    }
+
+    /// Plays a source when its destination has capacity. Adapters that forward source metadata
+    /// or iterator size queries keep engine voice controls. Use [`Self::play_adapted_voice`]
+    /// when the adapter hides those queries.
     pub fn play_source(&mut self, source: impl Source<Item = f32> + Send + 'static) -> bool {
-        if let Some(controller) = &self.capture {
-            controller.add(source);
-            return true;
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(controller) = &self.test_output {
-            controller.add(source);
-            return true;
-        }
-        self.resolve();
-        let Some(output) = &self.output else {
-            return false;
-        };
-        if output.play_raw(source).is_err() {
-            return false;
-        }
-        true
+        let voices = observe_voices(&source);
+        self.route_source(source, &voices)
     }
-    pub(super) fn submit(&mut self, source: CancelablePcm) -> bool {
-        if let Some(controller) = &self.capture {
-            controller.add(source.convert_samples::<f32>());
-            return true;
+
+    /// Applies an adapter while preserving the engine voice's routing and stop controls.
+    pub fn play_adapted_voice<S: Source<Item = f32> + Send + 'static>(
+        &mut self,
+        voice: VoiceSource,
+        adapt: impl FnOnce(VoiceSource) -> S,
+    ) -> bool {
+        self.play_source(voice.controlled::<_, false>(adapt))
+    }
+
+    fn route_source(
+        &mut self,
+        source: impl Source<Item = f32> + Send + 'static,
+        voices: &[Arc<VoiceShared>],
+    ) -> bool {
+        if let Some(capture) = &self.capture {
+            capture
+                .controller
+                .submit(source, voices, Route::Capture(&capture.owner))
+        } else {
+            self.hardware_input()
+                .is_some_and(|output| output.submit(source, voices, Route::DirectHardware))
         }
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(controller) = &self.test_output {
-            controller.add(source.convert_samples::<f32>());
-            return true;
+    }
+
+    /// Routes the media stream, which already holds its own single-stream permit.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn play_media_source(&mut self, source: crate::audio::media::MediaSource) -> bool {
+        if let Some(capture) = &self.capture {
+            capture.controller.submit(source, &[], Route::Media)
+        } else {
+            self.hardware_input()
+                .is_some_and(|output| output.submit(source, &[], Route::Media))
         }
+    }
+
+    fn hardware_input(&mut self) -> Option<&MixerInput> {
         self.resolve();
-        let Some(output) = &self.output else {
-            return false;
-        };
-        if output.play_raw(source.convert_samples::<f32>()).is_err() {
-            // The rejected owned source drops normally. No permit is manually freed.
-            return false;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(output) = &self.test_output {
+            return Some(output);
         }
-        true
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.output.as_ref().map(|output| output.mixer.as_ref());
+        #[cfg(target_arch = "wasm32")]
+        self.output.as_ref()?.input()
     }
 }
 

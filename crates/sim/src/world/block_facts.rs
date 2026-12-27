@@ -37,9 +37,7 @@ impl BlockPhysicsFlags {
         self.0 & other.0 == other.0
     }
 
-    /// Whether a block with these flags is climbable for an actor
-    /// (`Actor::onClimbableBlock`): any climbable block, or powder snow for a
-    /// wearer who can stand on it.
+    /// Powder snow also counts as climbable for an actor that can stand on it.
     #[must_use]
     pub const fn climbable_for(self, can_stand_on_snow: bool) -> bool {
         self.contains(Self::CLIMBABLE) || (can_stand_on_snow && self.contains(Self::POWDER_SNOW))
@@ -91,10 +89,36 @@ pub struct BlockPhysicsFacts {
     pub surface_response: SurfaceResponse,
 }
 
+impl BlockPhysicsFacts {
+    /// Whether the block's material is water or lava.
+    #[must_use]
+    pub const fn is_liquid(&self) -> bool {
+        self.flags.contains(BlockPhysicsFlags::WATER)
+            || self.flags.contains(BlockPhysicsFlags::LAVA)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockPhysicsSample {
     pub layers: Box<[BlockPhysicsFacts]>,
     pub identity: WorldCollisionIdentity,
+}
+
+/// The two wire layers fit inline. Edited and synthetic worlds can supply more.
+pub enum PhysicsLayers {
+    Single(BlockPhysicsFacts),
+    Pair([BlockPhysicsFacts; 2]),
+    Owned(Box<[BlockPhysicsFacts]>),
+}
+
+impl AsRef<[BlockPhysicsFacts]> for PhysicsLayers {
+    fn as_ref(&self) -> &[BlockPhysicsFacts] {
+        match self {
+            Self::Single(layer) => std::slice::from_ref(layer),
+            Self::Pair(layers) => layers,
+            Self::Owned(layers) => layers,
+        }
+    }
 }
 
 impl BlockPhysicsSample {
@@ -103,5 +127,15 @@ impl BlockPhysicsSample {
         self.layers
             .first()
             .expect("every block physics sample contains an explicit primary layer")
+    }
+
+    /// The layer vanilla's liquid lookup reads: the second when it holds a liquid, as in
+    /// seagrass, kelp and other waterlogged blocks, else the primary.
+    #[must_use]
+    pub fn liquid(&self) -> &BlockPhysicsFacts {
+        self.layers
+            .get(1)
+            .filter(|facts| facts.is_liquid())
+            .unwrap_or_else(|| self.primary())
     }
 }

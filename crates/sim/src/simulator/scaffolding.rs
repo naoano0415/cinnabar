@@ -79,6 +79,9 @@ pub(super) fn finish_tick(
     result: &mut TickResult,
 ) -> Result<(), WorldQueryError> {
     result.environment.climber_unsampled = true;
+    if input.terrain_wait {
+        return Ok(());
+    }
     if input.spectator {
         state.climber = None;
         state.on_climbable = false;
@@ -149,9 +152,8 @@ fn measure(
     }
 }
 
-/// Whether the single cell at the feet is climbable, as vanilla's
-/// `Actor::onClimbableBlock` reads it: the column under the actor's position
-/// at the box's feet height. A cell without usable facts is not climbable.
+/// Checks only the cell under the actor's position at the feet of its collision box.
+/// A cell without usable facts counts as unclimbable.
 fn feet_climbable(
     world: &(impl CollisionWorld + ?Sized),
     feet: crate::Vec3,
@@ -271,7 +273,7 @@ pub(super) fn primary(
 ) -> Result<crate::BlockPhysicsFacts, WorldQueryError> {
     let (facts, fresh) = sampled.primary(world, block)?;
     if let Some(fresh) = fresh {
-        sampled.identity = sampled.identity.merge(&fresh)?;
+        sampled.identity.merge_in_place(&fresh)?;
     }
     Ok(facts)
 }
@@ -290,7 +292,7 @@ fn rests_on_support(
         );
     let air = match world.primary_is_air(block)? {
         Some(air) => {
-            sampled.identity = sampled.identity.merge(&air.identity)?;
+            sampled.identity.merge_in_place(&air.identity)?;
             air.value
         }
         // Without material identity, air is the bare passable fact set.
@@ -443,7 +445,7 @@ impl<W: CollisionWorld + ?Sized> CollisionWorld for ScaffoldingView<'_, W> {
                     Some(value) => value,
                     None => {
                         let sample = self.inner.block_physics(block)?;
-                        identity = identity.merge(&sample.identity)?;
+                        identity.merge_in_place(&sample.identity)?;
                         sample
                             .layers
                             .iter()

@@ -62,7 +62,7 @@ pub use anim::{
 pub use bind::{
     BindState, CUSTOM_CONTROL_INSTANCE_KEY, CollectionItem, ControlLibrary, DataSource,
     EmptyLibrary, FactoryItem, bind, bind_incremental, bind_reporting, bind_shared, bind_stateful,
-    rebind, scoped_key,
+    derives_from, rebind, scoped_key,
 };
 pub use bound_tree::{BoundTree, LaidTree};
 pub use catalog::{Catalog, ControlScope, LoadError, ROOT_NAMESPACE, RawControl};
@@ -82,8 +82,8 @@ pub use form::{
     ActionElement, ActionForm, BoundedCatalogLibrary, ButtonImage, CachedLibrary, CatalogLibrary,
     CustomElement, CustomForm, FormButton, FormModel, FormRender, FormTemplates, ModalForm,
     ResolveCache, bind_form, bind_form_over, form_context, form_data_source, form_factory_id,
-    form_template, render_bound, render_bound_cached, render_bound_gated, render_form,
-    render_form_with,
+    form_template, render_bound, render_bound_cached, render_bound_gated, render_bound_interactive,
+    render_form, render_form_with,
 };
 pub use hud::{
     BossBar, ChatText, HudBindings, HudChanges, HudModel, HudSlot, HudTitle, Sidebar, Timed,
@@ -96,8 +96,8 @@ pub use input::{
 };
 pub use input::{
     CustomRoute, FOCUS_OVERRIDE_STOP, FocusContainer, FocusDirection, FocusMeta, FocusMove,
-    NavigationMode, controller_direction_claimed, default_focus, navigate, next_in_order,
-    set_focus,
+    NavigationMode, controller_direction_claimed, default_focus, default_focus_where, navigate,
+    next_in_order, set_focus,
 };
 pub use label::{LabelShape, TextOptions};
 pub use layout::{

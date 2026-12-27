@@ -23,6 +23,8 @@ pub struct ActorAnimationStore {
     pub(super) next_reset_generation: u64,
     pub(super) next_rest_reset_generation: u64,
     pub(super) stats: ActorAnimationStats,
+    /// Scheduled sounds and particles waiting for the host.
+    pub(super) clip_effects: Vec<ActorClipEffects>,
     /// Frame samples that failed or ran out of budget and drew the completed tick pair instead.
     pub(super) frame_fallbacks: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
@@ -31,6 +33,7 @@ pub struct ActorAnimationStore {
 
 #[derive(Debug)]
 pub(super) struct PackCatalog {
+    parent_setups: Option<Arc<evaluation::parent_setup::Setups>>,
     /// Rig geometry bindings with pack artwork; players may use session skin artwork instead.
     pub(super) artwork: std::collections::BTreeSet<u32>,
     pub(super) assets: Arc<RuntimeEntityAssets>,
@@ -91,6 +94,7 @@ impl ActorAnimationStore {
             next_reset_generation: 1,
             next_rest_reset_generation: 1,
             stats: ActorAnimationStats::default(),
+            clip_effects: Vec::new(),
             frame_fallbacks: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             schedule: Default::default(),
@@ -107,8 +111,16 @@ impl ActorAnimationStore {
             if let Some(vanilla) = &self.assets {
                 layout.plans.bind_attachments(vanilla);
             }
+            let layout = Arc::new(layout);
             PackCatalog {
-                layout: Arc::new(layout),
+                parent_setups: evaluation::parent_setup::Setups::bind(
+                    &assets,
+                    &layout,
+                    self.assets
+                        .as_deref()
+                        .map(|assets| (assets, self.layout.as_ref())),
+                ),
+                layout,
                 artwork: artwork.into_iter().collect(),
                 assets,
             }
@@ -127,6 +139,7 @@ impl ActorAnimationStore {
             pack.layout.plans.clear();
         }
         self.rigs.clear();
+        self.clip_effects.clear();
         self.skin_preparation = skin::SkinPreparationQueue::default();
         self.prewarm_skin_catalog();
         self.local_motion_authority = None;
@@ -181,6 +194,10 @@ impl ActorAnimationStore {
                 .local_body
                 .set_authority(Some(authority), &mut state.java.motion);
         }
+        state.parent_setups = self
+            .pack
+            .as_ref()
+            .and_then(|pack| pack.parent_setups.clone());
         state.reset_generation = self.next_reset_generation;
         state.rest_reset_generation = self.take_rest_generation().unwrap_or(0);
         self.bump_generation();
@@ -385,18 +402,37 @@ impl ActorAnimationStore {
 
     /// The rig's [`PresentationRevision`], without building its snapshot.
     pub fn presentation_revision(&self, runtime_id: u64) -> Option<PresentationRevision> {
-        let lifetime = self.runtime_to_lifetime.get(&runtime_id)?;
-        let state = self.rigs.get(lifetime)?;
-        Some(PresentationRevision::new(
-            *lifetime,
+        Some(self.rig_with_revision(runtime_id)?.1)
+    }
+
+    /// Resolves a rig and its cache identity with a single store lookup.
+    pub(super) fn rig_with_revision(
+        &self,
+        runtime_id: u64,
+    ) -> Option<(&ActorRigState, PresentationRevision)> {
+        let lifetime = *self.runtime_to_lifetime.get(&runtime_id)?;
+        let state = self.rigs.get(&lifetime)?;
+        Some((state, self.revision(lifetime, state)))
+    }
+
+    /// Both catalog changes and rig changes invalidate a presentation.
+    fn revision(&self, actor: ActorLifetimeId, state: &ActorRigState) -> PresentationRevision {
+        PresentationRevision::new(
+            actor,
             self.catalog_revision.0,
             state.presentation_revision.0,
-        ))
+        )
     }
 
     pub fn get(&self, runtime_id: u64) -> Option<ActorRigSnapshot<'_>> {
         let lifetime = *self.runtime_to_lifetime.get(&runtime_id)?;
         self.snapshot(lifetime, self.rigs.get(&lifetime)?)
+    }
+
+    /// Returns the body's completed simulation yaw, including for rigs outside the view.
+    pub fn tick_body_yaw(&self, runtime_id: u64) -> Option<f32> {
+        let lifetime = self.runtime_to_lifetime.get(&runtime_id)?;
+        Some(self.rigs.get(lifetime)?.motion.body_yaw)
     }
 
     /// The local actor's full-body pose while the main evaluation drives first-person hands.
@@ -539,7 +575,7 @@ impl ActorAnimationStore {
             skin_mesh: state
                 .skin_skeleton()
                 .and_then(|skeleton| skeleton.prepared.mesh.as_ref()),
-            skin_layers: &state.skin_layers,
+            skin_layers: &state.skin.layers,
             hand: state.hand_phases(),
             main_hand_equipped: state.equipped_main.0.as_deref(),
             item_animation: state.hand_phases().map(ItemAnimationState::from),
@@ -555,14 +591,17 @@ impl ActorAnimationStore {
                 state.completed_tick.saturating_sub(state.animation_epoch),
             )
             .with_input(state.history.back().copied())
-            .with_item_context(Some(&state.query_context), state.complete_spear_variables),
+            .with_rig(
+                if state.pack {
+                    self.pack.as_ref().map(|pack| pack.layout.as_ref())
+                } else {
+                    Some(self.layout.as_ref())
+                },
+                state,
+            ),
             java: state.java.motion,
             java_equipped: state.java.equipped(),
-            presentation_revision: PresentationRevision::new(
-                actor,
-                self.catalog_revision.0,
-                state.presentation_revision.0,
-            ),
+            presentation_revision: self.revision(actor, state),
         })
     }
 

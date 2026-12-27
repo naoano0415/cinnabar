@@ -1,4 +1,4 @@
-use crate::runtime::network::resource_packs::PackApplication;
+use client_packs::resource_packs::PackApplication;
 use client_runtime::network::NetworkHandle;
 use client_shell::menu::test_support as menu_fixture;
 use client_shell::ui_resources::UiRuntimeResource;
@@ -71,20 +71,26 @@ fn missing_core_layout(root: &Path) -> InstallLayout {
 fn failed_automatic_replacement_cannot_return_to_the_old_pause_menu() {
     let mut player_runtime = client_state::PlayerRuntime(player_state::PlayerState::new(1));
 
-    failed_automatic_replacement(&mut player_runtime, true, false);
+    failed_automatic_replacement(&mut player_runtime, true, false, "transfer.example.net");
 }
 
 #[test]
 fn failed_automatic_replacement_from_gameplay_reopens_the_launcher() {
     let mut player_runtime = client_state::PlayerRuntime(player_state::PlayerState::new(1));
 
-    failed_automatic_replacement(&mut player_runtime, false, false);
+    failed_automatic_replacement(&mut player_runtime, false, false, "transfer.example.net");
+}
+
+#[test]
+fn reconnect_after_a_failed_loopback_transfer_still_checks_the_server_key() {
+    let mut player_runtime = client_state::PlayerRuntime(player_state::PlayerState::new(1));
+    failed_automatic_replacement(&mut player_runtime, false, false, "127.0.0.1");
 }
 
 #[test]
 fn failed_remote_transfer_from_a_local_world_offers_retry_after_teardown() {
     let mut player_runtime = client_state::PlayerRuntime(player_state::PlayerState::new(1));
-    failed_automatic_replacement(&mut player_runtime, false, true);
+    failed_automatic_replacement(&mut player_runtime, false, true, "transfer.example.net");
 }
 
 #[test]
@@ -130,7 +136,7 @@ fn explicit_disconnect_discards_queued_terminal_events_and_closes_the_old_receiv
         .insert_resource(network)
         .insert_resource(ClientBlobCacheOwner::default())
         .insert_resource(ResourcePackAdmissionState::default())
-        .insert_resource(crate::runtime::network::session_registries::tests::collision_resource())
+        .insert_resource(crate::runtime::network::registry_test_support::collision_resource())
         .insert_resource(UiRuntimeResource(UiRuntime::new(1)))
         .insert_resource(client_state::PlayerRuntime(player_state::PlayerState::new(
             1,
@@ -187,7 +193,7 @@ fn app_with_core(root: &Path, script: &str) -> App {
         .insert_resource(NetworkHandle::<PackApplication>::disconnected())
         .insert_resource(ClientBlobCacheOwner::default())
         .insert_resource(ResourcePackAdmissionState::default())
-        .insert_resource(crate::runtime::network::session_registries::tests::collision_resource())
+        .insert_resource(crate::runtime::network::registry_test_support::collision_resource())
         .insert_resource(UiRuntimeResource(UiRuntime::new(1)))
         .insert_resource(client_state::PlayerRuntime(player_state::PlayerState::new(
             1,
@@ -326,7 +332,11 @@ fn failed_automatic_replacement(
     player_runtime: &mut client_state::PlayerRuntime,
     from_settings: bool,
     from_local_world: bool,
+    host: &str,
 ) {
+    use bridge::contract::{NETHERNET_SIGNALING_HTTP, NETHERNET_TARGET_PREFIX};
+    use client_session::connection::core_target;
+
     let root = TempRoot::new();
     let mut menu = MenuRuntime::new_with_layout(
         true,
@@ -361,7 +371,7 @@ fn failed_automatic_replacement(
             block_network_ids_are_hashes: false,
         }));
     client_world.connection.transfer_notice = Some(TransferNotice {
-        host: "transfer.example.net".to_owned(),
+        host: host.to_owned(),
         port: 19132,
     });
     let mut runtime = UiRuntime::new(old_generation);
@@ -374,7 +384,7 @@ fn failed_automatic_replacement(
         .insert_resource(NetworkHandle::<PackApplication>::disconnected())
         .insert_resource(ClientBlobCacheOwner::default())
         .insert_resource(ResourcePackAdmissionState::default())
-        .insert_resource(crate::runtime::network::session_registries::tests::collision_resource())
+        .insert_resource(crate::runtime::network::registry_test_support::collision_resource())
         .insert_resource(UiRuntimeResource(runtime))
         .insert_resource(player_runtime.clone())
         .insert_resource(client_world)
@@ -395,11 +405,12 @@ fn failed_automatic_replacement(
     let mut menu = app.world_mut().resource_mut::<MenuRuntime>();
     assert!(menu.is_visible());
     assert_eq!(menu.view().screen, MenuScreen::Play);
+    let failure = format!("Could not start {host}");
     assert!(
         menu.view()
             .disconnect_message
             .as_deref()
-            .is_some_and(|message| message.starts_with("Could not start transfer.example.net"))
+            .is_some_and(|message| message.starts_with(&failure))
     );
     if from_local_world {
         assert!(
@@ -411,11 +422,13 @@ fn failed_automatic_replacement(
     }
     assert!(menu.view().can_reconnect);
     menu.activate(MenuAction::Reconnect);
+    let retry = menu.take_join_intent().unwrap();
+    assert_eq!(retry.address, format!("{host}:19132"));
     assert_eq!(
-        menu.take_join_intent().unwrap().address,
-        "transfer.example.net:19132"
+        core_target(&retry.address, retry.requires_server_trust),
+        format!("{NETHERNET_TARGET_PREFIX}{NETHERNET_SIGNALING_HTTP}/{host}:19132")
     );
-    menu.show_join_failure("Could not start transfer.example.net".into());
+    menu.show_join_failure(failure);
     menu.activate(MenuAction::AddBack);
     assert_eq!(menu.view().screen, MenuScreen::Play);
     menu.activate(MenuAction::AddBack);

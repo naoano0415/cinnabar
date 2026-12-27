@@ -21,10 +21,14 @@ impl Below {
 
 /// Whether sorted `reads` hold any of `changes`.
 fn meets(reads: &[u64], changes: &Changes) -> bool {
-    changes
-        .0
-        .iter()
-        .any(|hash| reads.binary_search(hash).is_ok())
+    if changes.0.len() <= 4 && changes.0.len() < reads.len() {
+        changes
+            .0
+            .iter()
+            .any(|hash| reads.binary_search(hash).is_ok())
+    } else {
+        reads.iter().any(|hash| changes.0.contains(hash))
+    }
 }
 
 /// A `factory` control's creations join its parent, so only the parent can rebuild it.
@@ -42,6 +46,7 @@ impl Binder<'_> {
             // A factory's creations are hoisted to its parent, which rebuilds them.
             !node.track.hoisted
                 && node.track.source(&node.src).same(&src)
+                && node.track.repeat == repeat
                 && node.scope.same(scope)
                 && self.carry(node)
         });
@@ -49,6 +54,24 @@ impl Binder<'_> {
             Some(node) => node,
             None => self.create(key, src, scope, repeat, previous),
         }
+    }
+
+    /// Creates a control and, unless it is hidden, its subtree. Its own locals stay in
+    /// [`Self::create_own`], so they never pile up once per tree level.
+    fn create(
+        &mut self,
+        key: u64,
+        src: Src,
+        scope: &Scope,
+        repeat: usize,
+        previous: Option<Node>,
+    ) -> Node {
+        let (mut node, children) = self.create_own(key, src, scope, repeat, previous);
+        if let Some(scope) = children {
+            node.children = self.children_of(&node, &scope);
+            node.update_collection_size();
+        }
+        node
     }
 
     /// Keeps `node`, whose source and scope are unchanged, rebuilding only what a change reaches
@@ -158,6 +181,30 @@ impl Binder<'_> {
     fn rebuild(&mut self, previous: Node) -> Node {
         let src = previous.track.source(&previous.src).clone();
         let scope = previous.scope.clone();
-        self.create(previous.key, src, &scope, 0, Some(previous))
+        self.create(
+            previous.key,
+            src,
+            &scope,
+            previous.track.repeat,
+            Some(previous),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_keys_match_independently_of_order_and_duplicates() {
+        let mut changes = Changes::default();
+        let reads: Vec<u64> = (0..4096).map(|i| i * 2).collect();
+        for key in (0..1024).rev() {
+            changes.0.insert(key * 2 + 1);
+        }
+        assert!(!meets(&reads, &changes));
+        changes.0.insert(8190);
+        changes.0.insert(8190);
+        assert!(meets(&reads, &changes));
     }
 }

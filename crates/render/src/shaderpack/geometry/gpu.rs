@@ -3,17 +3,18 @@
 
 mod draws;
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
 
 use bevy::log::{debug, warn};
 use bevy::math::{DVec3, IVec3, Vec3};
 use bevy::platform::hash::FixedHasher;
-use bevy::prelude::{Entity, FromWorld, Has, Query, Res, ResMut, Resource, World, default};
+use bevy::prelude::{Entity, FromWorld, Has, Query, Res, ResMut, Resource, Time, World, default};
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::render_resource::{
-    BindGroup, BindGroupEntry, Buffer, BufferDescriptor, BufferId, BufferInitDescriptor,
-    BufferUsages, ComputePassDescriptor, PipelineCache,
+    BindGroupEntry, Buffer, BufferDescriptor, BufferId, BufferInitDescriptor, BufferUsages,
+    ComputePassDescriptor, PipelineCache,
 };
 use bevy::render::renderer::{RenderAdapter, RenderContext, RenderDevice, RenderQueue};
 use bevy::render::view::{ExtractedView, RenderVisibleEntities};
@@ -29,8 +30,7 @@ use super::pipelines::{
     storage_buffers_per_stage,
 };
 use super::residency::{
-    DEFAULT_GEOMETRY_BUDGET_BYTES, Eviction, Placement, Residency, ResidencyLog, SECTION_RADIUS,
-    section_distance,
+    DEFAULT_GEOMETRY_BUDGET_BYTES, Eviction, Placement, Residency, ResidencyLog, settled_horizon,
 };
 use super::shadow_cull::ShadowFrustum;
 use super::vertex::{CONSTANT_STREAM_WORDS, DRAW_ORIGIN_BYTES, TerrainLayout, draw_origin};
@@ -38,14 +38,16 @@ use crate::chunk::shaderpack_sources::{
     PackedChunkBuffers, PackedChunkSources, ResidentSections, terrain_multi_draw_indirect,
 };
 use crate::shaderpack::atlas::ShaderpackAtlas;
+use crate::shaderpack::buffer_groups::BufferGroups;
+use wgpu::BindGroup;
 
-/// Faces expanded per frame outside an origin move, bounding the frame's expansion work: a
-/// streaming burst spreads over frames instead of costing one frame its planning (~25 µs a
-/// section on the render thread) and dispatch. About 27 average sections, 2.3M faces a
-/// second at 140 fps, above the rate sections arrive from the server.
+/// Streaming budget of about 27 average sections per frame. A wide-layout rebase
+/// invalidates all resident faces at once, so it bypasses this budget.
 pub const FRAME_EXPANSION_FACES: u32 = 1 << 14;
 /// Camera travel, in blocks, after which sections waiting for room are tried again.
 const RETRY_DISTANCE: f64 = 16.0;
+/// Camera travel, in blocks, since the last retry that only a teleport makes.
+const TELEPORT_DISTANCE: f64 = 128.0;
 
 /// Host controls of the geometry adapter, in the render world.
 #[derive(Resource, Clone, Debug, PartialEq, Eq)]
@@ -127,6 +129,7 @@ struct Dispatch {
 #[derive(Default)]
 struct PreparedExpansion {
     dispatches: Vec<Dispatch>,
+    bindings: BufferGroups,
 }
 
 /// Iris-ready terrain geometry for shader packs. See the module documentation for the host
@@ -160,10 +163,7 @@ pub struct ShaderpackGeometry {
     /// The attribute table, jobs and parameters of each frame's expansion.
     expansion: ExpansionBuffers,
     overflow_reported: bool,
-    /// Eye distance within which every visible section is expanded; `None` when all are.
-    complete_radius: Option<f32>,
-    /// Eye distance of the nearest section the vertex budget left unexpanded at its last
-    /// overflow; `None` once no section waits.
+    /// See [`Self::budget_horizon`].
     budget_horizon: Option<f32>,
     /// Camera position when waiting sections were last retried.
     retry_eye: Option<DVec3>,
@@ -224,7 +224,6 @@ impl ShaderpackGeometry {
             prepared: PreparedExpansion::default(),
             expansion: ExpansionBuffers::default(),
             overflow_reported: false,
-            complete_radius: None,
             budget_horizon: None,
             retry_eye: None,
             memory_cap: None,
@@ -268,10 +267,46 @@ impl ShaderpackGeometry {
     }
 
     /// Eye distance past which the vertex budget leaves terrain undrawn, `None` while every
-    /// section fits. It ignores sections merely queued for
-    /// this frame's expansion, so it holds steady while terrain streams in.
+    /// section fits. It ignores sections merely queued for expansion and moves outwards only
+    /// gradually, so it holds steady while terrain streams in.
     pub fn budget_horizon(&self) -> Option<f32> {
         self.budget_horizon
+    }
+
+    /// Lets sections waiting for room try again once some is `freed` or `camera` has moved enough
+    /// that some may now be nearer than resident ones. A teleport, or terrain of which nothing
+    /// is left, starts over: the horizon described another place, and no section was refused
+    /// room at this one.
+    fn follow_eye(&mut self, camera: Option<DVec3>, freed: bool) {
+        let teleported = camera
+            .zip(self.retry_eye)
+            .is_some_and(|(camera, last)| last.distance(camera) > TELEPORT_DISTANCE);
+        if teleported || self.residency.holds_nothing() {
+            self.budget_horizon = None;
+            self.retry_eye = None;
+            self.residency.requeue_waiting();
+        }
+        let moved = camera.is_some_and(|camera| {
+            self.retry_eye
+                .is_none_or(|last| last.distance(camera) > RETRY_DISTANCE)
+        });
+        if freed || moved {
+            self.residency.retry_waiting();
+            self.retry_eye = camera.or(self.retry_eye);
+        }
+    }
+
+    /// Follows the nearest section left out for room, `seconds` after the last call; `reach` is
+    /// the pack's `far` without a horizon. Sections still queued may yet be left out, so the
+    /// horizon is not released before they settle.
+    fn settle_horizon(&mut self, eye: DVec3, reach: f32, seconds: f32) {
+        let settled = !self.residency.queues_undrawn();
+        self.budget_horizon = settled_horizon(
+            self.budget_horizon,
+            self.residency.nearest_left_out(eye),
+            reach,
+            if settled { seconds } else { 0.0 },
+        );
     }
 
     /// The expanded vertex the pages hold, which terrain pipelines must read.
@@ -349,7 +384,6 @@ impl ShaderpackGeometry {
         self.expansion = ExpansionBuffers::default();
         self.attributes.clear();
         self.attribute_key = None;
-        self.complete_radius = None;
         self.budget_horizon = None;
         self.retry_eye = None;
         self.memory_cap = None;
@@ -454,7 +488,9 @@ impl ShaderpackGeometry {
     }
 }
 
+/// Binds only the packed streams read by this expansion kernel.
 fn source_group(
+    bindings: &mut BufferGroups,
     device: &RenderDevice,
     cache: &PipelineCache,
     kind: JobKind,
@@ -486,10 +522,13 @@ fn source_group(
             resource: buffers.biome_query_tables.as_entire_binding(),
         },
     ]);
-    device.create_bind_group(
-        "shader-pack expansion sources",
-        &cache.get_bind_group_layout(&source_layout(kind)),
-        &entries,
+    bindings.get(
+        device.wgpu_device(),
+        &wgpu::BindGroupDescriptor {
+            label: Some("shader-pack expansion sources"),
+            layout: &cache.get_bind_group_layout(&source_layout(kind)),
+            entries: &entries,
+        },
     )
 }
 
@@ -502,6 +541,7 @@ pub(crate) struct GeometryInputs<'w> {
     block_ids: Option<Res<'w, ShaderpackBlockIds>>,
     /// The pack's `far`, the client render distance in blocks.
     frame: Option<Res<'w, render_scene::shaderpack::ShaderPackFrameInputs>>,
+    time: Option<Res<'w, Time>>,
     pipelines: Option<Res<'w, ExpansionPipelines>>,
     cache: Option<Res<'w, super::super::kernels::Kernels>>,
     device: Res<'w, RenderDevice>,
@@ -531,7 +571,7 @@ pub(crate) fn prepare_shaderpack_geometry(
     let Some(mut geometry) = geometry else {
         return;
     };
-    geometry.prepared = PreparedExpansion::default();
+    geometry.prepared.dispatches.clear();
     let settings = inputs.settings.as_deref().cloned().unwrap_or_default();
     if !settings.enabled || !geometry.supported {
         geometry.release_all();
@@ -569,17 +609,7 @@ pub(crate) fn prepare_shaderpack_geometry(
         .iter()
         .find(|(.., camera)| *camera)
         .map(|(_, view, ..)| view.world_from_view.translation().as_dvec3());
-    // Sections waiting for room get another chance once room is freed or the camera has moved
-    // enough that some of them may now be nearer than resident ones.
-    let moved = camera.is_some_and(|camera| {
-        geometry
-            .retry_eye
-            .is_none_or(|last| last.distance(camera) > RETRY_DISTANCE)
-    });
-    if freed || moved {
-        geometry.residency.retry_waiting();
-        geometry.retry_eye = camera.or(geometry.retry_eye);
-    }
+    geometry.follow_eye(camera, freed);
     // Everything below needs the chunk tables, the atlas and compiled kernels.
     let (Some(buffers), Some(textures), Some(atlas)) = (
         sources.buffers(),
@@ -659,6 +689,7 @@ pub(crate) fn prepare_shaderpack_geometry(
             camera,
         );
     }
+    geometry.prepared.bindings.finish();
     // A page whose sections fit in the others' free room drains, its sections moving, and
     // goes once empty; the draw lists name pages by index and are rebuilt.
     if let Some(page) = geometry.residency.finish_draining() {
@@ -668,28 +699,18 @@ pub(crate) fn prepare_shaderpack_geometry(
     } else {
         geometry.residency.start_draining();
     }
-    geometry.complete_radius = camera.and_then(|eye| {
-        geometry
-            .residency
-            .pending()
-            // Palette refreshes and page moves keep their existing drawable faces.
-            .filter(|entity| !geometry.residency.drawable(*entity))
-            .filter_map(|entity| sections.get(entity, buffers.tint_identity))
-            .map(|section| section_distance(section.origin, eye))
-            .min_by(f64::total_cmp)
-            .map(|nearest| (nearest.sqrt() - SECTION_RADIUS).max(0.0) as f32)
-    });
-    geometry
-        .log
-        .observe(&geometry.residency, expanded, geometry.complete_radius);
-    if geometry.residency.pending_len() == 0 {
-        geometry.budget_horizon = None;
-    }
     let far = inputs
         .frame
         .as_deref()
         .map(|frame| frame.render_distance)
         .filter(|far| *far > 0.0);
+    if let Some(eye) = camera {
+        let seconds = inputs.time.as_deref().map_or(0.0, |time| time.delta_secs());
+        geometry.settle_horizon(eye, far.unwrap_or(0.0), seconds);
+    }
+    geometry
+        .log
+        .observe(&geometry.residency, expanded, geometry.budget_horizon);
     camera_lists::build_draws(
         geometry,
         &inputs.device,
@@ -738,30 +759,20 @@ fn plan_frame(
     let job_capacity = frame_job_capacity(&device.limits(), geometry.attributes.len());
     let mut overflow = false;
     // Nearest first, so the budget and the frame's expansion go to what the camera sees most.
-    let mut queue: Vec<(f64, Entity)> = geometry
-        .residency
-        .take_queue()
-        .into_iter()
-        .filter_map(|entity| {
-            let section = sections.get(entity, buffers.tint_identity)?;
-            Some((
-                eye.map_or(0.0, |eye| section_distance(section.origin, eye)),
-                entity,
-            ))
-        })
-        .collect();
-    queue.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut requests = geometry.residency.take_requests(eye, |entity| {
+        let section = sections.get(entity, buffers.tint_identity)?;
+        Some(section.origin)
+    });
     let mut eviction = Eviction::default();
-    let mut queue = queue.into_iter();
-    while let Some((distance, entity)) = queue.next() {
+    while let Some(Reverse(request)) = requests.pop() {
+        let entity = request.entity;
         if planned_faces >= budget {
-            geometry.residency.enqueue(entity);
-            queue
-                .by_ref()
-                .for_each(|(_, rest)| geometry.residency.enqueue(rest));
+            requests.push(Reverse(request));
+            geometry.residency.defer(requests);
             break;
         }
         let Some(section) = sections.get(entity, buffers.tint_identity) else {
+            geometry.residency.stop_waiting(entity);
             continue;
         };
         let mut plan: SectionPlan = plan_section(&section.geometry, &tables);
@@ -776,49 +787,43 @@ fn plan_frame(
             return 0;
         }
         if planned_jobs + job_count > job_capacity {
-            geometry.residency.enqueue(entity);
-            queue
-                .by_ref()
-                .for_each(|(_, rest)| geometry.residency.enqueue(rest));
+            requests.push(Reverse(request));
+            geometry.residency.defer(requests);
             break;
         }
 
         let placement = geometry.residency.place_nearest(
             entity,
             &plan,
-            eye.map(|eye| (eye, distance)),
+            eye.map(|eye| (eye, request.distance())),
             &mut eviction,
         );
         let Some(placement) = placement else {
             if !geometry.residency.can_fit(plan.faces) {
                 // A changed mesh or budget can make this section fit later. Keep expanding
                 // the remaining sections rather than parking them behind this request.
-                geometry.residency.wait(entity);
+                geometry.residency.wait(entity, request.origin);
                 continue;
             }
             // Nothing farther is left to give up its room: this and every farther section
             // wait until room frees up or the camera moves.
             overflow = true;
-            geometry.budget_horizon =
-                eye.map(|_| (distance.sqrt() - SECTION_RADIUS).max(0.0) as f32);
-            geometry.residency.wait(entity);
-            queue
-                .by_ref()
-                .for_each(|(_, rest)| geometry.residency.wait(rest));
+            requests.push(Reverse(request));
+            geometry.residency.refuse(requests);
             break;
         };
         if !geometry.create_page(device, &placement) {
             // Out of device memory: keep the pages there are, and let nearer sections take
             // room from farther ones from now on.
-            geometry.residency.revoke(entity, &placement);
+            geometry
+                .residency
+                .revoke(entity, request.origin, &placement);
             let cap = geometry.residency.capacity_faces() * geometry.residency.face_bytes();
             geometry.memory_cap = Some(cap);
             geometry
                 .residency
                 .set_budget(settings.budget_bytes.min(cap));
-            queue
-                .by_ref()
-                .for_each(|(_, rest)| geometry.residency.enqueue(rest));
+            geometry.residency.defer(requests);
             break;
         }
         plan.place(placement.faces.start);
@@ -867,30 +872,41 @@ fn plan_frame(
     let mut source_groups: [Option<BindGroup>; 3] = Default::default();
     for (index, (kind_index, page)) in keys.into_iter().enumerate() {
         let kind = JOB_KINDS[kind_index];
-        let output = device.create_bind_group(
-            "shader-pack expansion output",
-            &output_layout,
-            &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: job_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: geometry.pages[page].as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: atlas.remap.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: geometry.expansion.params(index).expect("written above"),
-                },
-            ],
+        let output = geometry.prepared.bindings.get(
+            device.wgpu_device(),
+            &wgpu::BindGroupDescriptor {
+                label: Some("shader-pack expansion output"),
+                layout: &output_layout,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: job_buffer.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: geometry.pages[page].as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: atlas.remap.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: geometry.expansion.params(index).expect("written above"),
+                    },
+                ],
+            },
         );
         let sources = source_groups[kind_index]
-            .get_or_insert_with(|| source_group(device, cache, kind, buffers))
+            .get_or_insert_with(|| {
+                source_group(
+                    &mut geometry.prepared.bindings,
+                    device,
+                    cache,
+                    kind,
+                    buffers,
+                )
+            })
             .clone();
         geometry.prepared.dispatches.push(Dispatch {
             kind,
@@ -932,8 +948,7 @@ pub(crate) fn record_geometry_expansion(
         return;
     };
     let cache = &kernels.cache;
-    let prepared = std::mem::take(&mut geometry.prepared);
-    if prepared.dispatches.is_empty() {
+    if geometry.prepared.dispatches.is_empty() {
         return;
     }
     crate::gpu_timing::within_stage(
@@ -945,7 +960,7 @@ pub(crate) fn record_geometry_expansion(
                 label: Some("shader-pack terrain expansion"),
                 ..default()
             });
-            for dispatch in &prepared.dispatches {
+            for dispatch in geometry.prepared.dispatches.drain(..) {
                 let Some(pipeline) =
                     cache.get_compute_pipeline(pipelines.pipelines[dispatch.kind as usize])
                 else {

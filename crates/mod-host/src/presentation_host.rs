@@ -1,5 +1,5 @@
-//! The `presentation` imports: retained parameters of native world presentation, published only
-//! after a successful callback. The client merges every mod's output in load order.
+//! The `presentation` imports: retained parameters of native world presentation and the GUI scale,
+//! published only after a successful callback. The client resolves every mod's output in load order.
 
 use super::{
     MAX_IMPORT_WRITES, State,
@@ -8,9 +8,10 @@ use super::{
 use anyhow::{Result, bail};
 use std::{collections::BTreeMap, sync::Arc};
 use ui::mod_presentation::{
-    ActorSelector, Annotation, ChatAction, MAX_ANNOTATIONS, MAX_CHAT_ACTIONS, MAX_NAMETAG_RULES,
-    MAX_TINT_RULES, MAX_TOOLTIP_LINES, ModPresentation, NametagRule, NametagStyle,
-    NametagVisibility, Span, SpanPosition, Spans, Tint, TintRule, TintState, TooltipLine,
+    ActorSelector, Annotation, ChatAction, MAX_ANNOTATIONS, MAX_CHAT_ACTIONS, MAX_ITEM_SCALES,
+    MAX_NAMETAG_RULES, MAX_TINT_RULES, MAX_TOOLTIP_LINES, ModPresentation, NametagRule,
+    NametagStyle, NametagVisibility, Span, SpanPosition, Spans, Tint, TintRule, TintState,
+    TooltipLine, validate_gui_scale, validate_item_scale,
 };
 
 // The guest-facing limits in `mod-api` are the ones the shared presentation types enforce.
@@ -27,6 +28,11 @@ const _: () = assert!(
             == ui::mod_presentation::MAX_ITEM_TOOLTIP_LINES
         && mod_api::presentation::MAX_TOOLTIP_LINE_BYTES
             == ui::mod_presentation::MAX_TOOLTIP_LINE_BYTES
+        && mod_api::presentation::MAX_ITEM_SCALES == MAX_ITEM_SCALES
+        && mod_api::presentation::MIN_ITEM_SCALE == ui::mod_presentation::MIN_ITEM_SCALE
+        && mod_api::presentation::MAX_ITEM_SCALE == ui::mod_presentation::MAX_ITEM_SCALE
+        && mod_api::presentation::MIN_GUI_SCALE == ui::mod_presentation::MIN_GUI_SCALE
+        && mod_api::presentation::MAX_GUI_SCALE == ui::mod_presentation::MAX_GUI_SCALE
         && mod_api::presentation::MAX_CHAT_ACTIONS == MAX_CHAT_ACTIONS
         && mod_api::presentation::MAX_CHAT_ACTION_TEXT_BYTES
             == ui::mod_presentation::MAX_CHAT_ACTION_TEXT_BYTES
@@ -36,10 +42,13 @@ const _: () = assert!(
 /// One mod's committed presentation, its callback's staged copy and its write allowance.
 #[derive(Default)]
 pub(super) struct PresentationState {
-    committed: ModPresentation,
-    pending: Option<ModPresentation>,
+    committed: Arc<ModPresentation>,
+    pending: Option<Arc<ModPresentation>>,
     revision: u64,
     writes: u32,
+    /// Kept from one completed frame callback to the next. It is local UI, not world presentation.
+    gui_scale: Option<f32>,
+    pending_gui_scale: Option<Option<f32>>, // Outer none: the callback made no call.
 }
 
 impl PresentationState {
@@ -50,25 +59,45 @@ impl PresentationState {
             pending: None,
             revision: 0,
             writes: 0,
+            gui_scale: None,
+            pending_gui_scale: None,
         }
     }
 
     /// Moves only the staged presentation into the current committed owner.
     pub(super) fn accept(&mut self, transaction: Self) {
         self.pending = transaction.pending;
+        self.pending_gui_scale = transaction.pending_gui_scale;
     }
 
     /// All native presentation parameters, including global styles, are world-scoped.
     /// Reset through normal publication so consumers observe a fresh revision immediately.
+    /// The GUI scale also covers the menus outside a world, so it stays.
     pub fn clear_world(&mut self) {
-        self.pending = Some(ModPresentation::default());
+        self.pending = Some(Arc::default());
         self.commit();
     }
 
     /// Starts a callback with nothing staged and a fresh write allowance.
     pub fn begin(&mut self) {
         self.pending = None;
+        self.pending_gui_scale = None;
         self.writes = 0;
+    }
+
+    /// Replaces the GUI scale with the one a completed frame callback set, or none.
+    pub fn commit_frame(&mut self) {
+        self.gui_scale = self.pending_gui_scale.take().flatten();
+    }
+
+    /// Keeps the GUI scale through a restarted guest's `init`, unless that set or cleared it.
+    pub fn hold_gui_scale(&mut self) {
+        self.pending_gui_scale.get_or_insert(self.gui_scale);
+    }
+
+    /// The GUI scale the last completed frame callback set.
+    pub fn gui_scale(&self) -> Option<f32> {
+        self.gui_scale
     }
 
     /// Publishes staged parameters, giving changed output a process-unique revision.
@@ -85,18 +114,22 @@ impl PresentationState {
         (&self.committed, self.revision)
     }
 
-    /// The callback's working copy, starting from the committed parameters.
+    /// Clones retained parameters only on the first changed field.
     fn stage(&mut self) -> &mut ModPresentation {
-        self.pending.get_or_insert_with(|| self.committed.clone())
+        Arc::make_mut(
+            self.pending
+                .get_or_insert_with(|| Arc::clone(&self.committed)),
+        )
     }
+}
 
-    /// Compares only the imported field at admission, leaving publication a revision change.
-    fn replace<T: PartialEq>(&mut self, field: fn(&mut ModPresentation) -> &mut T, value: T) {
-        let current = self.pending.as_mut().unwrap_or(&mut self.committed);
-        if *field(current) != value {
-            *field(self.stage()) = value;
+/// Compare before detaching so repeated identical writes keep the revision.
+macro_rules! replace {
+    ($state:expr, $field:ident, $value:ident) => {
+        if $state.pending.as_ref().unwrap_or(&$state.committed).$field != $value {
+            $state.stage().$field = $value;
         }
-    }
+    };
 }
 
 /// Charges one presentation write, then checks hud authority and, when `actor_rows` is set,
@@ -260,6 +293,22 @@ fn tint_rules(tints: Vec<wit::ActorTint>) -> Result<Vec<TintRule>, String> {
         .collect()
 }
 
+/// Converts and validates at most [`MAX_ITEM_SCALES`] scales of distinct items. The count is
+/// checked first, so repeated identifiers cannot add work.
+fn item_scales(rows: Vec<wit::ItemScale>) -> Result<BTreeMap<Arc<str>, f32>, String> {
+    if rows.len() > MAX_ITEM_SCALES {
+        return Err("too many item scales".into());
+    }
+    let mut scales = BTreeMap::new();
+    for row in rows {
+        validate_item_scale(&row.identifier, row.scale)?;
+        if scales.insert(row.identifier.into(), row.scale).is_some() {
+            return Err("item scales need distinct identifiers".into());
+        }
+    }
+    Ok(scales)
+}
+
 impl wit::Host for State {
     fn set_nametag_style(
         &mut self,
@@ -270,8 +319,7 @@ impl wit::Host for State {
         }
         match style.map(nametag_style).transpose() {
             Ok(style) => {
-                self.presentation
-                    .replace(|output| &mut output.nametag_style, style);
+                replace!(self.presentation, nametag_style, style);
                 Ok(Ok(()))
             }
             Err(error) => Ok(Err(error)),
@@ -284,8 +332,7 @@ impl wit::Host for State {
         }
         match annotations(rows) {
             Ok(rows) => {
-                self.presentation
-                    .replace(|output| &mut output.annotations, rows);
+                replace!(self.presentation, annotations, rows);
                 Ok(Ok(()))
             }
             Err(error) => Ok(Err(error)),
@@ -299,8 +346,7 @@ impl wit::Host for State {
         }
         match nametag_rules(rules) {
             Ok(rules) => {
-                self.presentation
-                    .replace(|output| &mut output.nametag_rules, rules);
+                replace!(self.presentation, nametag_rules, rules);
                 Ok(Ok(()))
             }
             Err(error) => Ok(Err(error)),
@@ -314,8 +360,7 @@ impl wit::Host for State {
         }
         match tint_rules(rows) {
             Ok(rules) => {
-                self.presentation
-                    .replace(|output| &mut output.tint_rules, rules);
+                replace!(self.presentation, tint_rules, rules);
                 Ok(Ok(()))
             }
             Err(error) => Ok(Err(error)),
@@ -341,8 +386,32 @@ impl wit::Host for State {
         if let Err(error) = lines.iter().try_for_each(TooltipLine::validate) {
             return Ok(Err(error));
         }
-        self.presentation
-            .replace(|output| &mut output.tooltip_lines, lines);
+        replace!(self.presentation, tooltip_lines, lines);
+        Ok(Ok(()))
+    }
+
+    fn set_item_scales(&mut self, rows: Vec<wit::ItemScale>) -> Result<Result<(), String>> {
+        if let Err(error) = admit(self, false)? {
+            return Ok(Err(error));
+        }
+        match item_scales(rows) {
+            Ok(scales) => {
+                replace!(self.presentation, item_scales, scales);
+                Ok(Ok(()))
+            }
+            Err(error) => Ok(Err(error)),
+        }
+    }
+
+    /// Stages the GUI scale until the next completed frame callback.
+    fn set_gui_scale(&mut self, scale: Option<f32>) -> Result<Result<(), String>> {
+        if let Err(error) = admit(self, false)? {
+            return Ok(Err(error));
+        }
+        if let Err(error) = scale.map_or(Ok(()), validate_gui_scale) {
+            return Ok(Err(error));
+        }
+        self.presentation.pending_gui_scale = Some(scale);
         Ok(Ok(()))
     }
 
@@ -363,8 +432,7 @@ impl wit::Host for State {
         if let Err(error) = actions.iter().try_for_each(ChatAction::validate) {
             return Ok(Err(error));
         }
-        self.presentation
-            .replace(|output| &mut output.chat_actions, actions);
+        replace!(self.presentation, chat_actions, actions);
         Ok(Ok(()))
     }
 }

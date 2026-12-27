@@ -17,12 +17,14 @@ reads = [
     "core/catalog/artwork_limit.txt",
     "core/catalog/profile_overview_limit.txt",
     "packaging/android/AndroidManifest.xml",
+    "packaging/ios/runtime.json",
 ]
 
 [features]
 test-support = []
 
 [dependencies]
+image.workspace = true
 cosmetics = { path = "../cosmetics" }
 bridge = { path = "../bridge" }
 json-ui = { path = "../json-ui" }

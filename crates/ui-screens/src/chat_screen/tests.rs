@@ -35,6 +35,7 @@ fn long_multiline_chat_history_preserves_raw_and_translated_message_tails() {
         ui::ChatMessageKind::Translation,
     ] {
         let messages = VecDeque::from([ui::ChatMessage {
+            display_text: None,
             fifo_sequence: 1,
             received_millis: 0,
             kind,
@@ -75,6 +76,74 @@ fn long_multiline_chat_history_preserves_raw_and_translated_message_tails() {
             "{kind:?}"
         );
     }
+}
+
+#[test]
+fn a_display_rewrite_cannot_replace_a_server_message_command() {
+    use crate::chat_submission::{Submission, linked_command};
+    let mut catalog = json_ui::Catalog::default();
+    catalog.overlay_text(
+        "ui/row.json",
+        r##"{
+            "namespace":"chat",
+            "history":{"type":"panel","factory":{"name":"messages_factory",
+                "control_ids":{"chat_screen_messages":"chat.row"}}},
+            "row":{"type":"panel","size":[100,20],"controls":[
+                {"caption":{"type":"label","text":"#text"}},
+                {"field":{"type":"edit_box","size":[100,20],"text_box_name":"#message_text_box",
+                    "text_control":"command","controls":[{"command":{
+                        "type":"label","text":"#text","visible":false}}]}},
+                {"send":{"type":"button","size":[100,20],"button_mappings":[{
+                    "from_button_id":"button.menu_select","to_button_id":"button.send",
+                    "mapping_type":"pressed"}]}}
+            ]}
+        }"##,
+    );
+    let context = crate::menu_screens::retail_context();
+    let root = json_ui::resolve(&catalog, "chat.history", &context)
+        .control
+        .unwrap();
+    let library = json_ui::CatalogLibrary {
+        catalog: &catalog,
+        context: &context,
+    };
+    let messages = VecDeque::from([ui::ChatMessage {
+        display_text: Some("/other".into()),
+        fifo_sequence: 1,
+        received_millis: 0,
+        kind: ui::ChatMessageKind::System,
+        source: None,
+        message: "/original".into(),
+        parameters: Arc::from([]),
+    }]);
+    let input = ChatInput {
+        local_player: "Alex",
+        editor: &ui::ChatEditor::new(ui::MAX_CHAT_INPUT_BYTES).unwrap(),
+        messages: &messages,
+        first_message_id: 1,
+        suggestions: &[],
+        usage: None,
+        selected_suggestion: None,
+        annotations: &[],
+        clocks: &BTreeMap::new(),
+        now_millis: 0,
+    };
+    let data = chat_data(&input, &ChatSettings::default(), &|_| None);
+    let bound = json_ui::bind(&root, &data, &library);
+    let env = json_ui::LayoutEnv {
+        text: &crate::test_support::FixedText,
+        textures: &crate::test_support::NoTextures,
+    };
+    let laid = json_ui::layout(&bound, [100.0, 20.0], &env);
+    assert!(json_ui::emit(&laid, &env).iter().any(|node| {
+        matches!(&node.draw, json_ui::Draw::Text { text, .. } if text == "/other")
+    }));
+    let hits = json_ui::hit_regions(&laid);
+    let button = hits.iter().find(|hit| hit.kind == HitKind::Button).unwrap();
+    assert_eq!(
+        linked_command(button, &hits, true),
+        Submission::Command("/original")
+    );
 }
 
 #[test]
@@ -457,4 +526,64 @@ fn bedrock_chat_input_draws_vanilla_chat_screen_content() {
             }
         }
     }
+}
+
+#[test]
+fn history_reuses_unchanged_rows_across_typing_and_fifo_rollover() {
+    let editor = ui::ChatEditor::new(ui::MAX_CHAT_INPUT_BYTES).unwrap();
+    let clocks = BTreeMap::new();
+    let settings = ChatSettings::default();
+    let mut rows = history::Rows::default();
+    let message = |id: usize| ui::ChatMessage {
+        display_text: None,
+        fifo_sequence: id as u64,
+        received_millis: 0,
+        kind: ui::ChatMessageKind::System,
+        source: None,
+        message: format!("row {id}").into(),
+        parameters: Arc::from([]),
+    };
+    let mut messages: VecDeque<_> = (0..MAX_MESSAGES).map(message).collect();
+    let mut check = |messages: &VecDeque<_>, first, language, rebuilt| {
+        let input = ChatInput {
+            local_player: "Alex",
+            editor: &editor,
+            messages,
+            first_message_id: first,
+            suggestions: &[],
+            usage: None,
+            selected_suggestion: None,
+            annotations: &[],
+            clocks: &clocks,
+            now_millis: 100,
+        };
+        let cached = chat_data_with_history(&input, &settings, &|_| None, &mut rows, language);
+        assert_eq!(rows.rebuilt, rebuilt);
+        assert_eq!(cached, chat_data(&input, &settings, &|_| None));
+    };
+    check(&messages, 0, [0; 3], MAX_MESSAGES);
+    check(&messages, 0, [0; 3], 0);
+    messages.pop_front();
+    messages.push_back(message(MAX_MESSAGES));
+    check(&messages, 1, [0; 3], 1);
+    messages[12].message = "changed".into();
+    check(&messages, 1, [0; 3], 1);
+    check(&messages, 1, [1; 3], MAX_MESSAGES);
+}
+
+#[test]
+fn unchanged_suggestions_keep_their_rows_until_the_prefix_or_language_changes() {
+    let mut rows = Completions::default();
+    let choices = [Arc::from("/help")];
+    rows.refresh("/h", &choices, None, [0; 3], &|_| None);
+    let first = rows.items.clone();
+    rows.refresh("/h", &choices, None, [0; 3], &|_| {
+        panic!("translated twice")
+    });
+    assert!(Arc::ptr_eq(&first, &rows.items));
+    rows.refresh("/he", &choices, None, [0; 3], &|_| None);
+    assert!(!Arc::ptr_eq(&first, &rows.items));
+    let next = rows.items.clone();
+    rows.refresh("/he", &choices, None, [1; 3], &|_| None);
+    assert!(!Arc::ptr_eq(&next, &rows.items));
 }

@@ -97,11 +97,6 @@ impl WorldStream {
         }
         if camera_position.iter().all(|value| value.is_finite()) {
             self.priority.last_camera_position = camera_position;
-            self.requests.last_player_chunk = Some(ChunkKey::new(
-                self.authority.current_dimension(),
-                floor_to_i32(camera_position[0]).div_euclid(16),
-                floor_to_i32(camera_position[2]).div_euclid(16),
-            ));
         }
         let intake_deadline = self.budget.poll_deadline;
         let workers_first = std::mem::replace(&mut self.budget.worker_service_due, true);
@@ -121,12 +116,17 @@ impl WorldStream {
         while !self.service_yield_requested()
             && (report.light_results == 0 || !self.poll_budget_exhausted())
         {
-            let Ok(completion) = self.lighting.rx.try_recv() else {
+            // A solve owns one worker slot until its last section retires.
+            let Ok(batch) = self
+                .lighting
+                .rx
+                .try_recv_batch(|item| item.identity.batch_id)
+            else {
                 break;
             };
-            report.light_results += 1;
+            report.light_results += batch.len();
             self.service_item("light_result", |stream| {
-                stream.accept_light_completion(completion)
+                stream.accept_light_batch(batch);
             });
         }
         if self.service_yield_requested() {
@@ -375,6 +375,24 @@ impl WorldStream {
         let Some(center) = self.authority.terrain().sub_chunk(key) else {
             return CameraMedium::Air;
         };
+        let local_position = std::array::from_fn(|axis| {
+            block[axis].rem_euclid(16) as f32 + position[axis].rem_euclid(1.0)
+        });
+        // The surface sampler consults neighbours only for a liquid in the probe cell.
+        let local = local_position.map(|value| value.floor() as u8);
+        if local.iter().all(|&v| v < 16)
+            && ::meshing::ContributorResolver::resolve_direct(
+                self.mesh_inputs.classifier,
+                self.authority.runtime_assets(),
+                self.authority.network_id_mode(),
+                &center,
+                local,
+            )
+            .liquid_network_value()
+            .is_none()
+        {
+            return CameraMedium::Air;
+        }
         let mut adjacent: [Option<Arc<SubChunk>>; 27] = std::array::from_fn(|_| None);
         for offset @ [dx, dy, dz] in MeshNeighbourhood::liquid_sample_offsets() {
             if offset == [0, 0, 0] {
@@ -400,9 +418,6 @@ impl WorldStream {
                 debug_assert!(inserted);
             }
         }
-        let local_position = std::array::from_fn(|axis| {
-            block[axis].rem_euclid(16) as f32 + position[axis].rem_euclid(1.0)
-        });
         sample_camera_medium(
             self.mesh_inputs.classifier,
             self.authority.runtime_assets(),
@@ -542,6 +557,27 @@ impl WorldStream {
     /// Sets the overworld range StartGame's generator selects; call before terrain arrives.
     pub fn set_start_game_overworld_range(&mut self, range: DimensionRange) {
         self.authority.set_start_game_overworld_range(range);
+    }
+
+    /// Sets StartGame's base game version, which pins older interaction rules; `None` is any
+    /// version.
+    pub fn set_base_game_version(&mut self, version: Option<[u16; 3]>) {
+        self.authority.set_base_game_version(version);
+    }
+
+    /// Sets the login UUID the server lists the local player under; call before its player list.
+    pub fn set_local_player_uuid(&mut self, uuid: Option<[u8; 16]>) {
+        self.authority.set_local_player_uuid(uuid);
+    }
+
+    /// Commits what a sent use on an actor changes locally.
+    pub fn commit_actor_use(&mut self, sent: client_world::ActorUseDecision) {
+        self.authority.commit_actor_use(sent);
+    }
+
+    /// Runs one client tick with no live actor hovered while `held` is the held network item.
+    pub fn refresh_interact_text(&mut self, held: i32) {
+        self.authority.refresh_interact_text(held);
     }
 
     pub fn dimension_transfer_area_ready(&self, position: [f32; 3]) -> bool {

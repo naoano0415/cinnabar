@@ -3,6 +3,7 @@ use protocol_ids::{ActorDataKey, ActorFlag};
 
 mod hud;
 mod life_span;
+mod wither;
 
 #[test]
 fn player_session_artwork_does_not_require_a_pack_body_image() {
@@ -156,6 +157,7 @@ fn read_with(
         life_tick,
         finished: (false, false),
         state_time: 0.0,
+        rest_pivots: None,
         bones: &[],
         bone_names: &[],
     };
@@ -423,13 +425,12 @@ fn shake_time_query_reads_the_signed_retained_native_countdown() {
 }
 
 #[test]
-fn operation_work_and_transition_budgets_are_aggregate() {
+fn operation_and_work_budgets_are_aggregate() {
     let mut world_left = 1;
     let mut budget = EvalBudget {
         actor_left: 2,
         world_left: &mut world_left,
         work_left: 1,
-        transitions_left: MAX_CONTROLLER_TRANSITIONS_PER_TICK,
         used: 0,
         stack: Default::default(),
         static_draw: None,
@@ -437,11 +438,13 @@ fn operation_work_and_transition_budgets_are_aggregate() {
     assert_eq!(budget.charge(), Ok(()));
     assert_eq!(budget.charge(), Err(EvalError::WorldBudget));
     assert_eq!(budget.charge_work(), Ok(()));
+    // Work past its own allowance spends the operations left to the actor, then to the world.
+    assert_eq!(budget.charge_work(), Err(EvalError::WorldBudget));
+    *budget.world_left = 2;
+    assert_eq!(budget.charge_work(), Ok(()));
+    assert_eq!((budget.used, *budget.world_left), (2, 1));
     assert_eq!(budget.charge_work(), Err(EvalError::ActorBudget));
-    for _ in 0..MAX_CONTROLLER_TRANSITIONS_PER_TICK {
-        assert!(budget.take_transition());
-    }
-    assert!(!budget.take_transition());
+    assert_eq!(budget.charge(), Err(EvalError::ActorBudget));
 }
 
 #[test]
@@ -494,6 +497,11 @@ fn item_and_vehicle_queries_read_equipment_and_links_with_vanilla_argument_forms
         1.0
     );
     assert_eq!(any(&[text("slot.weapon.mainhand"), text("crossbow")]), 0.0);
+    let mut many = vec![text("slot.weapon.mainhand"), MolangValue::Number(0.0)];
+    many.extend((0..77).map(|index| text(&format!("pack:item_{index}"))));
+    assert_eq!(any(&many), 0.0);
+    many.push(text("minecraft:crossbow"));
+    assert_eq!(any(&many), 1.0);
     let riding = |name: &str| {
         read(
             "query.is_riding_any_entity_of_type",
@@ -852,7 +860,7 @@ fn hurt_queries_read_the_client_countdown() {
 }
 
 #[test]
-fn state_queries_read_target_swell_shield_and_death() {
+fn state_queries_read_target_swell_and_death() {
     let mut actor = actor_with_metadata(HashMap::from([
         (6, ActorMetadataValue::Long(42)),
         (19, ActorMetadataValue::Int(14)),
@@ -864,19 +872,6 @@ fn state_queries_read_target_swell_shield_and_death() {
     assert_eq!(read(&actor, &input, 0, "query.has_target"), 0.0);
     actor.status.death_ticks = 9;
     assert_eq!(read(&actor, &input, 0, "query.death_ticks"), 9.0);
-    assert_eq!(read(&actor, &input, 0, "query.is_shield_powered"), 0.0);
-    actor.attributes.insert(
-        "minecraft:health".into(),
-        protocol::ActorAttribute {
-            name: "minecraft:health".into(),
-            min: 0.0,
-            max: 300.0,
-            current: 150.0,
-            default: None,
-            modifiers: Arc::from([]),
-        },
-    );
-    assert_eq!(read(&actor, &input, 0, "query.is_shield_powered"), 1.0);
 }
 
 #[test]
@@ -1144,6 +1139,7 @@ fn default_bone_pivot_reads_the_authored_rest_pivot() {
         life_tick: 0,
         finished: (false, false),
         state_time: 0.0,
+        rest_pivots: None,
         bones: &bones,
         bone_names: &names,
     };

@@ -139,7 +139,6 @@ fn allocated_but_undrawn_target_is_not_exact_presented_evidence() {
         stale_generation_instances: 0,
         orphan_allocations: 0,
         transparent_sort_generation: 0,
-        model_witness: None,
     };
 
     assert!(!acknowledgement.is_exact());
@@ -423,12 +422,12 @@ fn packed_chunk_shader_parses_and_validates() {
         "const OVERLAY_MASK: u32 = {}u;",
         assets::MATERIAL_FLAG_OVERLAY_MASK
     )));
-    assert!(shader.contains("mix(sampled.rgb, tinted, sampled.a)"));
+    assert!(shader.contains("mix(vec3(1.0), tint_gamma, texture.a)"));
     assert!(shader.contains("in.biome_record,"));
     assert!(shader.contains("greedy_uv"));
-    assert!(shader.contains("var<storage, read> biome_records: array<u32>"));
+    assert_biome_record_layout(&module);
     assert!(shader.contains("var<storage, read> biome_tints: array<BiomeTintGpu>"));
-    assert!(shader.contains("local_position - normal * 0.001"));
+    assert!(shader.contains("in.local_position - quad_shape_normal(in.quad_shape) * 0.001"));
     assert!(shader.contains("(coordinate.x << 8u) | (coordinate.z << 4u) | coordinate.y"));
     assert!(shader.contains("fn packed_biome_tint_index"));
     assert!(shader.contains("fn unpack_linear_rgb10"));
@@ -488,7 +487,7 @@ fn world_shaders_sample_shared_lightmap_at_their_native_stage() {
         assert!(shader.contains("import render::lighting::{"));
         assert!(!shader.contains("const LIGHT_CURVE: array<f32, 16>"));
         assert!(!shader.contains("fn lit_colour("));
-        assert!(shader.contains("lighting: vec3<f32>"));
+        assert_eq!(shader.contains("lighting: vec3<f32>"), baked_colour);
         let vertex = shader.split("@fragment").next().unwrap();
         assert!(!vertex.contains("atmosphere.sun_direction_daylight.w"));
         let fragment = shader.split("@fragment").nth(1).unwrap();
@@ -566,6 +565,36 @@ fn chunk_shader_reads_cube_light_from_expanded_origin_without_changing_stream_bi
     ));
     assert_eq!(std::mem::size_of::<PackedQuad>(), 8);
     assert_eq!(std::mem::size_of::<meshing::PackedQuadLighting>(), 8);
+}
+
+/// The GPU must read the original packed words without a prefix or padding.
+fn assert_biome_record_layout(module: &naga::Module) {
+    let records = shader_binding(module, 7);
+    assert_eq!(
+        records.space,
+        naga::AddressSpace::Storage {
+            access: naga::StorageAccess::LOAD,
+        }
+    );
+    let naga::TypeInner::Struct { members, .. } = &module.types[records.ty].inner else {
+        panic!("biome records need a storage block");
+    };
+    let [words] = members.as_slice() else {
+        panic!("biome records must contain only the word stream");
+    };
+    assert_eq!(words.offset, 0);
+    let naga::TypeInner::Array {
+        base,
+        stride: 4,
+        size: naga::ArraySize::Dynamic,
+    } = module.types[words.ty].inner
+    else {
+        panic!("biome records must retain the packed word stride");
+    };
+    assert_eq!(
+        module.types[base].inner,
+        naga::TypeInner::Scalar(naga::Scalar::U32)
+    );
 }
 
 /// Finds a compiled world binding without depending on source variable names.

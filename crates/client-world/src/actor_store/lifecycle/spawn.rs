@@ -35,7 +35,7 @@ impl ActorStore {
             self.facts.entity_assets.as_deref(),
             &self.facts.custom_actor_facts,
         );
-        let fact = self.resolve_entity_fact(&spawn.kind);
+        let fact = self.facts.entity_fact(&spawn.kind);
         let render_revision = self.allocate_render_revision();
         let mut actor = ActorSnapshot::from_spawn(
             spawn,
@@ -47,6 +47,9 @@ impl ActorStore {
         actor.interaction_traits = interaction_traits;
         self.bind_actor_seat(&actor);
         self.effect_members.update(&mut actor);
+        if let ActorKind::Player { uuid, .. } = &actor.kind {
+            self.roster.ready_appearances.changed(*uuid);
+        }
         self.actors.insert(runtime_id, actor);
         self.queue_rocket_launch_audio(runtime_id);
         if self.remote_state_excluded_runtime_id == Some(runtime_id) {

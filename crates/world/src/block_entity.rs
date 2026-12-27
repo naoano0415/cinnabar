@@ -4,12 +4,15 @@ use thiserror::Error;
 
 use crate::{BlockIds, ChunkKey, SubChunk, SubChunkKey};
 mod cell_overlays;
+#[path = "nbt_tree.rs"]
+mod nbt_tree;
 mod piston_motion;
 mod shape_actor;
 pub use cell_overlays::{
     CELL_OVERLAYS_BLOCK_ENTITY_ID, CellOverlay, CellOverlays, OverlayItem, OverlayLook,
     ResolvedCellOverlays,
 };
+pub use nbt_tree::{NbtCompound, NbtValue};
 pub use piston_motion::{PistonMotion, PistonStep};
 pub use shape_actor::ShapeActor;
 
@@ -77,8 +80,6 @@ pub struct BlockEntityNbt {
     pub(crate) parsed: Arc<std::sync::OnceLock<Option<Arc<crate::NbtCompound>>>>,
     id: Option<Arc<str>>,
     embedded_position: Option<[i32; 3]>,
-    note_candidate: RootByteCandidate,
-    powered_candidate: RootByteCandidate,
 }
 
 impl PartialEq for BlockEntityNbt {
@@ -89,15 +90,6 @@ impl PartialEq for BlockEntityNbt {
 }
 
 impl Eq for BlockEntityNbt {}
-
-/// Bounded root-byte metadata retained for id-less Note discrimination.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RootByteCandidate {
-    #[default]
-    Absent,
-    Value(u8),
-    Invalid,
-}
 
 impl BlockEntityNbt {
     /// Prefix-decodes exactly one named root compound and preserves its exact
@@ -135,8 +127,6 @@ impl BlockEntityNbt {
                     parsed: Arc::default(),
                     id: None,
                     embedded_position: None,
-                    note_candidate: RootByteCandidate::Absent,
-                    powered_candidate: RootByteCandidate::Absent,
                 },
                 consumed,
                 semantic_error,
@@ -146,8 +136,6 @@ impl BlockEntityNbt {
 
         let mut id = None;
         let mut position = [None; 3];
-        let mut note_candidate = RootByteCandidate::Absent;
-        let mut powered_candidate = RootByteCandidate::Absent;
         let mut semantic_error: Option<BlockEntityNbtError> = None;
         loop {
             let tag =
@@ -213,14 +201,6 @@ impl BlockEntityNbt {
                         position[slot] = Some(value);
                     }
                 }
-                "note" => prefer_wire_or_first_semantic(
-                    scan_root_byte_candidate(&mut note_candidate, tag, &mut reader, &mut state),
-                    &mut semantic_error,
-                )?,
-                "powered" => prefer_wire_or_first_semantic(
-                    scan_root_byte_candidate(&mut powered_candidate, tag, &mut reader, &mut state),
-                    &mut semantic_error,
-                )?,
                 _ => prefer_wire_or_first_semantic(
                     scan_payload(tag, &mut reader, &mut state, 1),
                     &mut semantic_error,
@@ -244,8 +224,6 @@ impl BlockEntityNbt {
             parsed: Arc::default(),
             id,
             embedded_position,
-            note_candidate,
-            powered_candidate,
         };
         if semantic_error.is_none() {
             nbt.shape_actor = ShapeActor::from_nbt(&nbt);
@@ -267,16 +245,6 @@ impl BlockEntityNbt {
     #[must_use]
     pub const fn embedded_position(&self) -> Option<[i32; 3]> {
         self.embedded_position
-    }
-
-    #[must_use]
-    pub const fn note_candidate(&self) -> RootByteCandidate {
-        self.note_candidate
-    }
-
-    #[must_use]
-    pub const fn powered_candidate(&self) -> RootByteCandidate {
-        self.powered_candidate
     }
 
     /// Returns actor geometry inputs cached when this immutable NBT snapshot was decoded.
@@ -458,19 +426,6 @@ impl DecodedSubChunk {
     }
 }
 
-/// Bytes vanilla's lenient NBT read consumes for one root at the start of
-/// `input`: one byte for a non-compound root, the rest of the input when a
-/// compound is malformed.
-pub(crate) fn lenient_nbt_len(input: &[u8]) -> usize {
-    match input.first() {
-        Some(&COMPOUND_TAG) => {
-            BlockEntityNbt::scan_prefix(input).map_or(input.len(), |(_, consumed, _)| consumed)
-        }
-        Some(_) => 1,
-        None => 0,
-    }
-}
-
 const COMPOUND_TAG: u8 = 10;
 
 #[derive(Debug, Clone)]
@@ -564,25 +519,6 @@ fn prefer_wire_or_first_semantic<T>(
     }
 }
 
-fn scan_root_byte_candidate(
-    candidate: &mut RootByteCandidate,
-    tag: u8,
-    reader: &mut Reader<'_>,
-    state: &mut ScanState,
-) -> Result<(), BlockEntityNbtError> {
-    let value = if tag == 1 {
-        Some(reader.read_u8("root byte candidate")?)
-    } else {
-        scan_payload(tag, reader, state, 1)?;
-        None
-    };
-    *candidate = match (*candidate, value) {
-        (RootByteCandidate::Absent, Some(value)) => RootByteCandidate::Value(value),
-        _ => RootByteCandidate::Invalid,
-    };
-    Ok(())
-}
-
 #[derive(Debug, Default)]
 struct ScanState {
     tags: usize,
@@ -617,7 +553,7 @@ fn scan_payload(
         1 => reader.skip(1, "byte"),
         2 => reader.skip(2, "short"),
         3 => reader.skip_zigzag_i32("int"),
-        4 => reader.skip_zigzag_i64("long"),
+        4 => reader.read_zigzag_i64("long").map(|_| ()),
         5 => reader.skip(4, "float"),
         6 => reader.skip(8, "double"),
         7 => {
@@ -672,7 +608,7 @@ fn scan_payload(
             let len = reader.read_collection_length("long array")?;
             reader.check_collection_limit(len, 1, "long array elements")?;
             for _ in 0..len {
-                reader.skip_zigzag_i64("long array element")?;
+                reader.read_zigzag_i64("long array element")?;
             }
             Ok(())
         }
@@ -800,7 +736,9 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn skip_zigzag_i64(&mut self, context: &'static str) -> Result<(), BlockEntityNbtError> {
+    /// Checks the final byte before discarding the upper bits of an overflowing long.
+    fn read_zigzag_i64(&mut self, context: &'static str) -> Result<i64, BlockEntityNbtError> {
+        let mut value = 0_u64;
         for index in 0..10 {
             let byte = self.read_u8(context)?;
             if index == 9 {
@@ -811,8 +749,9 @@ impl<'a> Reader<'a> {
                     return Err(BlockEntityNbtError::VarLongOverflow);
                 }
             }
+            value |= u64::from(byte & 0x7f) << (index * 7);
             if byte & 0x80 == 0 {
-                return Ok(());
+                return Ok(((value >> 1) as i64) ^ -((value & 1) as i64));
             }
         }
         Err(BlockEntityNbtError::VarLongTooLong)

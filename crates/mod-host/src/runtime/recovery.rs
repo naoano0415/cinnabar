@@ -41,14 +41,10 @@ impl Instance {
         let open = self.panel_open();
         let open_order = self.store.data().controls.open_order;
         let open_requested = self.store.data().controls.open_requested;
-        // This placeholder is never entered or published; both result paths restore real state.
-        let placeholder = Store::new(
-            self.pre.engine(),
-            State::new(ModGrants::default(), String::new(), Declared::default()),
-        );
-        let previous = std::mem::replace(&mut self.store, placeholder);
-        self.store = Store::new(self.pre.engine(), previous.into_data());
-        let initialized = Self::initialize(&self.pre, &mut self.store);
+        self.store.restart(self.pre.engine());
+        // The new guest's `init` runs before its first frame, when the list must be unknown.
+        let invisible_effects = self.store.data_mut().facts.invisible_effects.take();
+        let initialized = Self::initialize(&self.pre, self.store.guest_mut());
         self.charge_callback_time(timing);
         match initialized {
             Ok((exports, fuel)) => {
@@ -63,6 +59,7 @@ impl Instance {
                 return Err(error.context("mod quarantined after frame fuel recovery failed"));
             }
         }
+        self.store.data_mut().facts.invisible_effects = invisible_effects;
         self.store.data_mut().controls.open_order = open_order;
         self.store.data_mut().controls.open_requested = open_requested;
         self.set_panel_open(open);
@@ -83,6 +80,7 @@ impl State {
             hud,
             presentation,
             facts,
+            files,
             pending,
             writes,
             grants: _,
@@ -93,9 +91,6 @@ impl State {
             camera_writes,
             pending_camera: _,
             camera_delta: _,
-            packet_delay_ms: _,
-            pending_packet_delay: _,
-            packet_delay_writes,
             gameplay_facts: _,
             controls,
             world: _,
@@ -116,24 +111,27 @@ impl State {
             output,
             inventory,
             events: _,
+            imports_clock: _,
             clock: _,
             touch,
+            packet_link,
         } = self;
         *pending = None;
         *pending_screens = None;
         *writes = 0;
         *gameplay_reads = 0;
         *camera_writes = 0;
-        *packet_delay_writes = 0;
         *calls = 0;
         *output = 0;
         hud.rollback();
         presentation.begin();
         facts.begin();
+        files.begin();
         controls.rollback();
         environment.rollback();
         inventory.begin();
         touch.begin_callback();
+        packet_link.rollback();
     }
 }
 

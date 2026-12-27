@@ -16,6 +16,14 @@ use client_ui::ui_runtime::UiRuntime;
 const FISHING_ROD_CAST_METADATA: u32 = 1;
 
 impl ActorEquipmentInput {
+    /// True when there are no held or worn layers.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.main.is_none()
+            && self.off.is_none()
+            && self.body.is_none()
+            && self.armor.iter().all(Option::is_none)
+    }
+
     /// Carries owner identity and complete equipment into attachable queries while retaining timing.
     pub fn attachable_input<'a>(
         &'a self,
@@ -479,7 +487,11 @@ pub fn local_held_map_ids(
 ) -> [Option<i64>; 2] {
     use inventory::inventory_ledger::InventoryTarget;
     let map_id = |stack: &protocol::NetworkItemStack| {
-        held_map_id(&stream.authority().canonical_item_stack(stack)?)
+        let authority = stream.authority();
+        let identifier = authority.stack_identifier(stack)?;
+        (&*identifier == assets::facts::FILLED_MAP_IDENTIFIER)
+            .then(|| held_map_id(&authority.canonical_item_stack(stack)?))
+            .flatten()
     };
     [
         ui.and_then(|_| player_runtime.selected_stack())
@@ -656,6 +668,7 @@ mod tests {
             main_hand: None,
             off_hand: None,
             equipment_count: 0,
+            slot_network_ids: Default::default(),
             held_network_ids: [0; 2],
             held_variants: Default::default(),
             main_hand_metadata: 0,

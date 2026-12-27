@@ -13,6 +13,10 @@ Back up the file and both Favorites directories when moving profiles. If
 `.cinnabar-favorites-recovery` contains a list for the profile, the client uses
 that list. It preserves pin changes when the primary list cannot be replaced.
 
+Settings → General exports settings and key bindings to a JSON file under `settings-exports`.
+Imports require confirmation. Favorites, server pins, command macros and their bindings,
+privacy, recording, logging and update preferences stay on this device.
+
 The other routes below retain their documented selection policy. OreUI is drawn in our
 own code with vanilla component geometry, states, spacing and type metrics, using shipped original
 artwork. Text uses shipped Cinnangles faces; Minecraft content is never
@@ -21,8 +25,8 @@ bundled or committed.
 OreUI body text uses Cinnangles Seven and headings use Cinnangles Ten, both derived from the
 shipped Cinnangles Sans. `make font-seven-assets` and `make font-ten-assets` build optional,
 hash-checked carriers ahead of startup. Missing or invalid carriers use the default font.
-Each face maps its Latin, Greek, Cyrillic and symbol ranges; the shipped Sans carrier, which
-covers the Basic Multilingual Plane, draws every other scalar. Missing regular, bold, italic and monospace mathematical Latin
+Each face maps its Latin, Greek, Cyrillic and symbol ranges; the shipped Sans carrier draws the remaining
+supported characters in the Basic Multilingual Plane. Missing regular, bold, italic and monospace mathematical Latin
 letters and digits are derived from the source Latin glyphs when building shipped carriers.
 Bold adds one source texel and italic uses a stepped lean. These original fallback glyphs
 make styled server MOTDs readable; they do not establish native fallback-font parity.
@@ -32,21 +36,16 @@ Their outlines use a 1000-unit em; the runtime loader applies generated pair spa
 raster em. The carrier table owns line metrics; source glyphs supply word
 spacing and bearings. Sans pixel-grid text snaps its final unrotated
 glyph edges to device pixels; face rasters draw filtered at their semantic size.
-No game fonts are read by the client.
+With consent, preparation overlays the [pinned Java bitmap font](../assets/java-font-source.json)
+on Sans only. Unmapped characters keep their outlines. A failed download leaves a complete
+open-font carrier, and a later preparation can upgrade it. Direct `font-assets --font`
+exports for the JSON-UI editor and Figma plugin always use the open font.
 
 Five and Five Bold are registered as optional OreUI roles for future screens. Build them with
 `make font-five-assets` and `make font-five-bold-assets`. JSON-UI `font_type: "smooth"` labels
 use the optional Noto Sans face (`make font-smooth-assets`), then pack sheet glyphs and Sans; without it
-they keep the default font. Regenerate the reviewed faces using
-Python 3.14, numpy, scipy and fontTools:
-
-```sh
-python3 tools/fonts/build_faces.py --sans assets/fonts/CinnanglesSans.ttf \
-    --out assets/fonts --manifests assets --reviewed assets/fonts ten seven five five-bold
-```
-
-`--reviewed` preserves existing name metadata and timestamps and verifies every generated table.
-It does not establish a license; see [the notices](../THIRD_PARTY_NOTICES.md#cinnangles-fonts).
+they keep the default font. See the [font build instructions](../tools/fonts/README.md)
+and [license notices](../THIRD_PARTY_NOTICES.md#cinnangles-fonts).
 Source coverage is complete, but characters absent from the source, script shaping, owner visual acceptance, and live per-scale text parity remain open gates.
 
 ## Screen routes
@@ -69,7 +68,7 @@ and supported. Treatment toggles are true only when the service's treatment list
 | Dressing Room | classic skin selector | Owner-approved custom layout | OreUI character preview and skin cards; installed starter skins and imported PNGs |
 | Disconnected | `/disconnected` | JSON-UI unless treatment toggle 0x42 (default off) | `disconnect_screen.json` |
 | Send invites | invite screen | JSON-UI (dev override only) | not built |
-| Inventory, trade, containers | `/gameplay/inventory` ... | JSON-UI (dev option only) | Java-styled path (owner exception) |
+| Inventory, trade, containers | `/gameplay/inventory` ... | JSON-UI (dev option only) | JSON-UI container screens |
 | Profile, inbox, message, friends drawer, add friend, screenshots, storage, report | various | **OreUI-only** (no JSON-UI switch) | OreUI for profile, inbox, friends drawer |
 | Achievements | `/achievements` | OreUI, needs Xbox Live | not built |
 
@@ -137,9 +136,10 @@ their native artwork. Live animation review remains open.
 
 ## Runtime artwork
 
-- Shipped original artwork supplies every OreUI icon, control face, animation and illustration at
-  its native key and dimensions. `tools/oreui_icons` generates the PNG sources and
-  `assets/oreui-icons-source.json`; `make oreui-icons-assets` compiles the hash-checked carrier.
+- Cinnabar ships original artwork for OreUI icons, control faces, animations and illustrations.
+  Artwork keys use stable names under `assets/`. Sleep animations and stills share the `sleep_` prefix.
+  `tools/oreui_icons` generates the PNG sources and `assets/oreui-icons-source.json`.
+  `make oreui-icons-assets` compiles the hash-checked carrier.
   Button faces keep the native state-specific nine-slice insets. Switches, sliders, segmented
   controls and radio diamonds use their native role fills and bevel geometry.
 - Nothing is read from an installed game. The profile banner and Create New World preview show
@@ -161,14 +161,14 @@ its typed inputs. The saved-accounts picker, which vanilla lacks, is an OreUI mo
 - Settings: full native option coverage, controller binding glyphs, account management,
   Touch/Party services, and storage subroutes remain incomplete. Runtime
   artwork and shipped Cinnangles font carriers are integrated; locale shaping, hidden-tab
-  animation resumption and matched captures remain open; see `../plan.md`.
+  animation resumption and matched captures remain open; see [the UI ledger](evidence/gates/ui.toml).
 - Bed: text colour and secondary-button theme colours (unrecovered).
 - Death: the carrier owns its gradient, title, reason and button layout. Controller
   timing, death camera, respawn transitions and hardcore variants still need matched
   native captures.
 - Profile: the vanilla card, Overview and Stats layout is implemented. Matched vanilla
   captures, full navigation, screenshot persistence, privacy/offline distinctions and achievement
-  reward/progress metadata remain incomplete; see `profile-parity.md` and `../plan.md`.
+  reward/progress metadata remain incomplete; see `profile-parity.md` and [the UI ledger](evidence/gates/ui.toml).
 - Inbox: matched captures, preference toggles, subscriber variants and rich message templates.
 - Friends drawer: search field (not interactive), tab icons, the People list (only friends
   currently in worlds are known).

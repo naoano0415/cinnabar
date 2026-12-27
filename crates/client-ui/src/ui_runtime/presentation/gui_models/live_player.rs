@@ -1,6 +1,6 @@
 //! The HUD uses the same geometry and evaluated bones as the world player.
 
-use super::super::UiPresentationRuntime;
+use super::super::{UiPresentationRuntime, player_preview::fitting::OrbitBounds};
 use glam::{Affine3A, Mat3, Quat, Vec3, Vec4};
 #[cfg(any(test, feature = "test-support"))]
 use render_model::ActorVertex;
@@ -15,6 +15,8 @@ pub(super) struct ModelGeometry {
     pub(super) texture_key: Option<String>,
     /// A cosmetic anchored to the head turns with it in a screen's live renderer.
     pub(super) follows_head: bool,
+    pub(super) is_pet: bool,
+    pub(super) companion: bool,
 }
 
 impl ModelGeometry {
@@ -95,6 +97,7 @@ pub(super) struct LivePlayer {
     part_bindings: [Option<(usize, Affine3A)>; 6],
     pub(super) fire_size: Option<[f32; 2]>,
     pub(super) outer_y: f32,
+    pub(super) pair: Option<OrbitBounds>,
     /// `[pitch, yaw]` of the gliding body in degrees, applied about the feet.
     pub(super) glide: Option<[f32; 2]>,
     /// Whether this frame's publication captured the actor, so a screen may draw it.
@@ -297,7 +300,7 @@ impl UiPresentationRuntime {
             && self.preview.menu_preview_model.cosmetics == key.cosmetics
             && self.gui_models.live_player.hat_motion == key.hat_motion
             && self.preview.menu_preview_model.cape_key == key.cape_key
-            && self.gui_models.wearing_elytra == key.wearing_elytra
+            && self.preview.player_preview_gear.elytra.is_some() == key.wearing_elytra
             && self.cape_binding() == key.cape_binding
             && std::sync::Arc::ptr_eq(&self.images.textures, &key.textures)
             && same(self.gui_models.player_layers.source(), key.layers.as_ref())
@@ -345,7 +348,7 @@ impl UiPresentationRuntime {
         key.hat_motion.clone_from(&live.hat_motion);
         key.cape_key
             .clone_from(&self.preview.menu_preview_model.cape_key);
-        key.wearing_elytra = self.gui_models.wearing_elytra;
+        key.wearing_elytra = self.preview.player_preview_gear.elytra.is_some();
         key.cape_binding = cape_binding;
         key.textures = textures;
         key.layers = layers;
@@ -446,8 +449,8 @@ impl UiPresentationRuntime {
         swimming: bool,
         emote: Option<(cosmetics::emotes::Item, f64)>,
     ) {
-        let draw_cape =
-            self.preview.menu_preview_model.cape_key.is_some() && !self.gui_models.wearing_elytra;
+        let draw_cape = self.preview.menu_preview_model.cape_key.is_some()
+            && self.preview.player_preview_gear.elytra.is_none();
         let live = &mut self.gui_models.live_player;
         #[cfg(test)]
         {
@@ -466,6 +469,7 @@ impl UiPresentationRuntime {
         live.head_bone = None;
         live.frame = Affine3A::IDENTITY;
         live.body.geometry = None;
+        live.pair = None;
         live.cape.geometry = None;
         live.hats.retain(|item, model| {
             model.geometry = None;
@@ -561,6 +565,28 @@ impl UiPresentationRuntime {
             live.bones.get(index).copied()
         });
         live.body.capture(geometry, &live.bones, frame);
+        live.pair = self
+            .preview
+            .menu_preview_model
+            .companion_bounds()
+            .map(|bounds| {
+                let lying = swimming
+                    || live.glide.is_some()
+                    || local.actor().is_some_and(|actor| {
+                        actor_animation::AnimatedActor::flag(
+                            actor,
+                            protocol_ids::ActorFlag::Crawling.wire_value(),
+                        )
+                    });
+                bounds.with_actor(
+                    geometry,
+                    live.part_bindings
+                        .map(|binding| binding.map(|(index, _)| index)),
+                    rig.scale * glam::Vec3::from(rig.axis_scale).abs().max_element()
+                        / super::super::player_preview::PLAYER_MODEL_SCALE,
+                    lying,
+                )
+            });
         let head_index = live.part_bindings[0].map(|(index, _)| index);
         live.head_bone = head_index.and_then(|index| live.bones.get(index).copied());
         live.head = head_index.and_then(|index| {
@@ -588,19 +614,29 @@ impl UiPresentationRuntime {
         live.hat_pose
             .retain(|item, _| self.preview.menu_preview_model.cosmetics.contains(item));
         for &hat in &self.preview.menu_preview_model.cosmetics {
-            if render_model::hats::rig(hat).is_ground_effect() {
+            let hat_rig = render_model::hats::rig(hat);
+            if hat_rig.is_ground_effect() {
                 continue;
             }
             let cache = live.hat_pose.entry(hat).or_default();
-            let Some(index) = cache.anchor(hat, rig.attachments, rig.bone_names) else {
-                continue;
-            };
-            let Some(head) = live.bones.get(index) else {
-                continue;
+            let (anchor, frame, follows_head) = if hat_rig.companion().is_some() {
+                (hat_rig.preview_anchor(), basis, false)
+            } else {
+                let Some(index) = cache.anchor(hat, rig.attachments, rig.bone_names) else {
+                    continue;
+                };
+                let Some(head) = live.bones.get(index) else {
+                    continue;
+                };
+                (
+                    *head,
+                    frame,
+                    live.head_bones.get(index).copied().unwrap_or(false),
+                )
             };
             let pose = cache.pose(
                 hat,
-                *head,
+                anchor,
                 live.hat_motion.get(&hat).copied().unwrap_or_default(),
             );
             let world = frame.matrix3.to_cols_array_2d();
@@ -613,19 +649,20 @@ impl UiPresentationRuntime {
                     translation[row],
                 ]
             });
-            for index in 0..render_model::hats::rig(hat).emitters().len() {
-                if let Some(transform) =
-                    render_model::hats::rig(hat).emitter_transform(index, &pose, &pose, world, 1.0)
+            for index in 0..hat_rig.emitters().len() {
+                if let Some(transform) = hat_rig.emitter_transform(index, &pose, &pose, world, 1.0)
                 {
                     live.emitters.push((hat, index, transform));
                 }
             }
             let model = live.hats.entry(hat).or_insert_with(|| ModelGeometry {
                 texture_key: Some(hat.texture_key()),
+                is_pet: hat_rig.is_pet,
+                companion: hat_rig.companion().is_some(),
                 ..Default::default()
             });
-            model.capture(&render_model::hats::rig(hat).geometry, &pose, frame);
-            model.follows_head = live.head_bones.get(index).copied().unwrap_or(false);
+            model.capture(&hat_rig.geometry, &pose, frame);
+            model.follows_head = follows_head;
         }
         if draw_cape && let Some(cape) = &self.gui_models.sources.cape {
             let bindings = if let Some(bindings) =

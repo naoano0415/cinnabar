@@ -19,6 +19,23 @@ const AMBIENT_LIGHT: f32 = 3.5;
 const FULL_AMBIENT_LIGHT: f32 = 10.0;
 
 impl WorldStream {
+    /// Returns the column's light revision in publication order, or none after eviction.
+    #[must_use]
+    pub fn column_light_revision(&self, key: ChunkKey) -> Option<u64> {
+        self.lighting.store.column_revision(key)
+    }
+
+    /// Returns the last solved light for an authoritative section, including solved darkness.
+    #[must_use]
+    pub fn solved_light_section(&self, key: SubChunkKey) -> Option<&SubChunkLight> {
+        if !self.authority.terrain().is_sub_chunk_loaded(key) {
+            return None;
+        }
+        let ownership = self.lighting.sections.ownership(key)?;
+        let light = self.lighting.store.light(key)?;
+        (ownership.light_revision == light.generation()).then_some(light.as_ref())
+    }
+
     /// Retained `(block, sky)` light in the current dimension. Outside its admitted
     /// height uses the dimension default; unresolved or non-finite positions read dark.
     #[must_use]
@@ -71,10 +88,8 @@ impl WorldStream {
         Some((f32::from(sky) + added).min(FULL_AMBIENT_LIGHT) / FULL_AMBIENT_LIGHT)
     }
 
-    /// Light that shades a rope. A lead takes the light of the actor it holds, as the base
-    /// game's `ActorRenderer::renderLeash` draws it with that actor's
-    /// `ActorShaderManager::setupShaderParameters`; light not yet solved leaves it unlit like
-    /// the actor's body. A fishing line stays fully lit.
+    /// A lead uses full light until the leashed actor's light is known, then shares it.
+    /// Fishing lines stay fully lit.
     #[must_use]
     pub fn rope_light(&self, rope: &client_world::RopeView) -> (u8, u8) {
         rope.leashed

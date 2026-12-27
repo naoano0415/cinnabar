@@ -30,6 +30,11 @@ impl ContentHash {
         }
     }
 
+    /// Never starts a whole-archive hash for a dependency comparison.
+    pub(crate) fn cached(&self) -> Option<[u8; 32]> {
+        self.digest.get().copied()
+    }
+
     /// Hashes an archive once; concurrent readers share the completed digest.
     pub(crate) fn get(&self, bytes: &[u8]) -> [u8; 32] {
         *self.digest.get_or_init(|| {
@@ -50,6 +55,13 @@ impl ContentHash {
 impl crate::ValidatedPack {
     /// Identifies archive bytes, admitted paths and decryption bindings without reading files.
     pub fn compile_identity(&self) -> [u8; 32] {
+        *self
+            .compile_identity
+            .get_or_init(|| self.compute_compile_identity())
+    }
+
+    /// Includes the finalized logical index, which can differ for the same archive.
+    fn compute_compile_identity(&self) -> [u8; 32] {
         /// Frames variable-length paths so adjacent index entries cannot alias.
         fn part(hash: &mut Sha256, bytes: &[u8]) {
             hash.update((bytes.len() as u64).to_le_bytes());

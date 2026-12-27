@@ -16,7 +16,7 @@ use launcher::local_worlds::world::World;
 use crate::lifecycle::children::{self, Spawned};
 
 use super::{
-    Cancel, lock,
+    Cancel, LocalTerrain, lock,
     world::{WorldError, failed},
 };
 
@@ -38,6 +38,8 @@ pub(crate) struct StartSpec {
     /// [`HostGrant::AtLaunch`] runner gets the host resolved first; a [`HostGrant::WhenReady`] one
     /// gets the host known at launch, `None` while it still loads.
     pub host_xuid: Option<String>,
+    /// The access to its blocks that a native server is readied for.
+    pub local_terrain: LocalTerrain,
 }
 
 /// When a runner's servers apply the host's operator grant.
@@ -88,6 +90,11 @@ pub(crate) trait Instance: Send + Sync {
 
 /// Launches local servers; `start` returns once the server accepts connections.
 pub(crate) trait Runner: Send + Sync {
+    /// Acquisition in progress outside the official BDS installation.
+    fn setup_progress(&self) -> Option<launcher::local_worlds::world::Setup> {
+        None
+    }
+
     fn start(&self, spec: &StartSpec, cancel: &Cancel) -> Result<Arc<dyn Instance>, WorldError>;
     /// When this runner's next start applies the host's operator grant.
     fn host_grant(&self) -> HostGrant;
@@ -111,6 +118,10 @@ pub(crate) enum Ending {
 /// reported, or before the launch returns when it could not be started.
 pub(crate) type ExitHook = Box<dyn FnOnce(Ending) + Send>;
 
+/// Sees each line a child prints first. A line it returns true for is not logged and never
+/// counts as readiness or a command's response.
+pub(crate) type LineTap = Box<dyn FnMut(&str) -> bool + Send>;
+
 /// A child that announces readiness on stdout and reads the `stop` line protocol on stdin.
 pub(crate) struct Launch {
     pub address: String,
@@ -121,6 +132,7 @@ pub(crate) struct Launch {
     pub label: String,
     /// Learns how the child ended. It must not wait for anything that waits for this child's exit.
     pub on_exit: Option<ExitHook>,
+    pub tap: Option<LineTap>,
 }
 
 /// A launched server process.
@@ -169,15 +181,19 @@ pub(crate) fn launch(
     spec: Launch,
     cancel: &Cancel,
 ) -> Result<Arc<Process>, WorldError> {
-    let spawned = spawn(
-        command,
-        spec.address,
-        spec.ready,
-        spec.label,
-        spec.on_exit,
-        spec.save_budget,
-    )?;
-    await_ready(spawned, spec.timeout, cancel)
+    launch_observed(command, spec, cancel, |_| {})
+}
+
+/// Both output streams are drained before a startup failure is returned.
+pub(super) fn launch_observed(
+    command: Command,
+    spec: Launch,
+    cancel: &Cancel,
+    observe: impl Fn(&str) + Clone + Send + 'static,
+) -> Result<Arc<Process>, WorldError> {
+    let timeout = spec.timeout;
+    let spawned = spawn(command, spec, observe)?;
+    await_ready(spawned, timeout, cancel)
 }
 
 /// A started child and the signal of its ready line.
@@ -186,16 +202,21 @@ struct Spawn {
     ready: Receiver<()>,
 }
 
-/// Starts `command` as a tracked child whose output is logged under `label`; `on_exit` runs once
-/// on every path, as [`ExitHook`] describes.
+/// `on_exit` runs once on every path, as [`ExitHook`] describes.
 fn spawn(
     mut command: Command,
-    address: String,
-    is_ready: fn(&str) -> bool,
-    label: String,
-    on_exit: Option<ExitHook>,
-    save_budget: Duration,
+    spec: Launch,
+    observe: impl Fn(&str) + Clone + Send + 'static,
 ) -> Result<Spawn, WorldError> {
+    let Launch {
+        address,
+        ready: is_ready,
+        label,
+        on_exit,
+        mut tap,
+        save_budget,
+        ..
+    } = spec;
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -221,11 +242,16 @@ fn spawn(
     let output_ack = Arc::new(OutputAck::default());
     let mut readers = Vec::new();
     if let Some(stdout) = stdout {
+        let observe = observe.clone();
         let label = label.clone();
         let mut timing = super::startup_timing::StartupTiming::new(started, child.id());
         let output_ack = Arc::clone(&output_ack);
         readers.push(thread::spawn(move || {
             for_each_line(stdout, |line| {
+                observe(line);
+                if tap.as_mut().is_some_and(|tap| tap(line)) {
+                    return;
+                }
                 tracing::debug!("{label}: {line}");
                 output_ack.observe(line);
                 timing.observe(&label, line);
@@ -238,7 +264,10 @@ fn spawn(
     if let Some(stderr) = stderr {
         let label = label.clone();
         readers.push(thread::spawn(move || {
-            for_each_line(stderr, |line| tracing::info!("{label}: {line}"));
+            for_each_line(stderr, |line| {
+                observe(line);
+                tracing::info!("{label}: {line}");
+            });
         }));
     }
     {
@@ -475,6 +504,10 @@ impl Instance for Process {
 
     fn exited_cleanly(&self) -> bool {
         self.has_exited() && lock(&self.status).is_some_and(|status| status.success())
+    }
+
+    fn console(&self, command: &str) -> io::Result<()> {
+        self.send(command)
     }
 
     /// The BDS wrapper owns operator reconciliation; a raw child cannot grant it.

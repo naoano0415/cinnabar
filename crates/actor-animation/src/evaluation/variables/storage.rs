@@ -52,7 +52,7 @@ pub(super) struct Storage {
     pub values: Vec<Slot>,
     pub temps: Vec<Slot>,
     /// Every slot assigned since clearing, including slots subsequently unassigned.
-    assigned: Vec<u64>,
+    pub assigned: Vec<u64>,
     /// Temporary slots assigned since their last clear.
     pub live_temps: Vec<usize>,
     /// Each stored string slot owns one live side-table entry.
@@ -112,7 +112,7 @@ impl Storage {
 }
 
 /// Visits set bits in slot order without allocating an index list.
-fn indices(words: &[u64]) -> impl Iterator<Item = usize> + '_ {
+pub(super) fn indices(words: &[u64]) -> impl Iterator<Item = usize> + '_ {
     words.iter().enumerate().flat_map(|(word, &bits)| {
         let mut bits = bits;
         std::iter::from_fn(move || {

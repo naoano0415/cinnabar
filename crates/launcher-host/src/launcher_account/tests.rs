@@ -4,12 +4,13 @@ use {super::*, launcher::menu::auth::AuthState};
 fn review_ui_account_changes_wake_catalog_without_repeated_poll_wakes() {
     let (wake, changes) = bounded(1);
     let mut snapshot = Snapshot {
-        catalog_wake: Some(wake),
+        catalogs: CatalogSchedule::new(wake),
         ..Default::default()
     };
     let account = Account {
         state: CoreAuth::SignedIn,
         gamertag: Some("Alex".into()),
+        xuid: None,
         verification_uri: None,
         user_code: None,
         reason: None,
@@ -48,27 +49,6 @@ fn review_ui_catalog_wait_handles_wakes_and_shutdown() {
     assert!(!wait_catalog(&stop, &changes));
 }
 
-// A pinged server that sent no pong reads offline instead of loading.
-#[test]
-fn a_round_answers_for_every_target() {
-    let pong = ServerPing {
-        address: "a:1".to_owned(),
-        online: true,
-        ping_ms: 40,
-        ..ServerPing::default()
-    };
-    let targets = ["a:1".to_owned(), "b:2".to_owned()];
-    let round = round_results(&targets, vec![pong.clone()]);
-    assert_eq!(round[0], pong);
-    assert_eq!(round[1].address, "b:2");
-    assert!(!round[1].online);
-    assert!(
-        round_results(&targets, Vec::new())
-            .iter()
-            .all(|ping| !ping.online)
-    );
-}
-
 #[test]
 fn tile_images_sort_into_button_layers() {
     let image = |id: &str| bridge::MessageImage {
@@ -91,7 +71,7 @@ fn tile_images_sort_into_button_layers() {
         realm_invites: 2,
         ..Home::default()
     };
-    let menu = menu_home(&home, 0);
+    let menu = menu_home(&home);
     let art = menu.play_art.expect("play art");
     assert_eq!(art.default_background, "/art/background.img");
     assert_eq!(art.hover_foreground, "/art/hoverForeground.img");
@@ -167,6 +147,7 @@ fn core_account_states_map_to_menu_sign_in_states() {
         verification_uri: Some("https://aka.ms/remoteconnect".into()),
         user_code: Some("ABCD".into()),
         gamertag: None,
+        xuid: None,
         reason: Some("expired".into()),
     };
     assert_eq!(auth_state(&account(CoreAuth::Offline)), None);
@@ -190,20 +171,6 @@ fn core_account_states_map_to_menu_sign_in_states() {
         Some(AuthState::Failed("expired".into()))
     );
 }
-#[test]
-fn duplicate_ping_targets_keep_the_same_online_result() {
-    let targets = vec!["server.test".into(), "server.test".into()];
-    let results = round_results(
-        &targets,
-        vec![ServerPing {
-            address: targets[0].clone(),
-            online: true,
-            ..Default::default()
-        }],
-    );
-    assert_eq!(results.len(), 2);
-    assert!(results.iter().all(|ping| ping.online));
-}
 /// Each build a rolling channel republishes under one version is announced once.
 #[test]
 fn successive_builds_of_one_version_each_announce_a_release() {
@@ -224,17 +191,14 @@ fn successive_builds_of_one_version_each_announce_a_release() {
     assert_eq!(new_release(&mut seen, Some(&second)), Some(&second));
 }
 
-#[test]
-fn account_responses_from_before_sign_out_are_discarded() {
-    let snapshot = Arc::new(Mutex::new(Snapshot::default()));
-    let generation = auth_generation(&snapshot);
-    let (sign_out, _requests) = bounded(1);
-    let (alive, _stop) = bounded(0);
-    let mut account = LauncherAccount {
-        snapshot: Arc::clone(&snapshot),
+/// An account link without workers, and the sign-out queue that must stay open.
+fn unpolled_account(snapshot: &Arc<Mutex<Snapshot>>) -> (LauncherAccount, Receiver<()>) {
+    let (sign_out, requests) = bounded(1);
+    let account = LauncherAccount {
+        snapshot: Arc::clone(snapshot),
         sign_out,
         profile_refresh: crossbeam_channel::bounded(1).0,
-        _alive: alive,
+        _alive: bounded(0).0,
         socket_dir: PathBuf::new(),
         message_reports: crossbeam_channel::unbounded().0,
         invites: crossbeam_channel::unbounded().0,
@@ -242,6 +206,47 @@ fn account_responses_from_before_sign_out_are_discarded() {
         realm_leave: tokio::sync::mpsc::unbounded_channel().0,
         cinnabar_rosters: crossbeam_channel::unbounded().0,
     };
+    (account, requests)
+}
+
+/// The XUID must not wait for the profile, nor outlive the account it names.
+#[test]
+fn the_account_xuid_precedes_the_profile_and_ends_at_sign_out() {
+    let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+    let (mut account, _requests) = unpolled_account(&snapshot);
+    assert_eq!(account.account_xuid(), None);
+    let report = |state, xuid: &str| {
+        publish(&snapshot, |snapshot| {
+            snapshot.set_account(Account {
+                state,
+                gamertag: None,
+                xuid: Some(xuid.into()),
+                verification_uri: None,
+                user_code: None,
+                reason: None,
+            });
+        });
+    };
+    for (state, xuid) in [
+        (CoreAuth::SignedIn, ""),
+        (CoreAuth::Failed, "2535400000000001"),
+        (CoreAuth::SignedOut, "2535400000000001"),
+    ] {
+        report(state, xuid);
+        assert_eq!(account.account_xuid(), None, "{state:?} names nobody");
+    }
+    report(CoreAuth::SignedIn, "2535400000000001");
+    assert!(account.profile().is_none(), "the profile is still loading");
+    assert_eq!(account.account_xuid().as_deref(), Some("2535400000000001"));
+    assert!(account.sign_out());
+    assert_eq!(account.account_xuid(), None);
+}
+
+#[test]
+fn account_responses_from_before_sign_out_are_discarded() {
+    let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+    let generation = auth_generation(&snapshot);
+    let (mut account, _requests) = unpolled_account(&snapshot);
     assert!(account.sign_out());
     publish_account(&snapshot, generation, |snapshot| {
         snapshot.realms = Some(Vec::new());
@@ -265,7 +270,7 @@ fn home_counts_and_messages_include_only_available_inbox_categories() {
         ]
     }))
     .unwrap();
-    let menu = menu_home(&home, 0);
+    let menu = menu_home(&home);
     assert_eq!(menu.inbox_unread, 5);
     assert_eq!(menu.inbox_counts.get(&3), Some(&3));
     assert_eq!(menu.inbox.len(), 1);

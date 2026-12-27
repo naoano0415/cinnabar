@@ -1,38 +1,8 @@
-//! Optional outline providers and shared raster admission.
+//! Shared limits for raster scratch space.
 
 use super::*;
 
 const MAX_ALPHA_BYTES: usize = 64 * 1024 * 1024;
-
-/// Compiles both complete character maps, preferring the primary face on overlap.
-pub fn compile_outline_font_with_fallback(
-    primary_path: &Path,
-    primary_bytes: &[u8],
-    fallback_path: &Path,
-    fallback_bytes: &[u8],
-    manifest: [u8; 32],
-    config: OutlineFontConfig,
-) -> Result<CompiledFontCarrier, FontCompileError> {
-    validate_config(primary_bytes, manifest, config)?;
-    validate_config(fallback_bytes, manifest, config)?;
-    if primary_bytes
-        .len()
-        .checked_add(fallback_bytes.len())
-        .is_none_or(|bytes| bytes as u64 > MAX_FONT_SOURCE_BYTES)
-    {
-        return Err(invalid("outline providers exceed source byte bound"));
-    }
-    let primary = source::parse(primary_path, primary_bytes)?;
-    let fallback = source::parse(fallback_path, fallback_bytes)?;
-    complete::compile(
-        &[
-            (primary_path, primary_bytes, &primary),
-            (fallback_path, fallback_bytes, &fallback),
-        ],
-        manifest,
-        config,
-    )
-}
 
 /// Admits raster scratch before allocating any coverage buffers.
 pub(super) fn add_charge(previous: usize, amount: usize) -> Result<usize, FontCompileError> {
@@ -81,25 +51,6 @@ pub(super) fn metric_charge(
     pixels
         .checked_add(pixels.max(1))
         .ok_or_else(|| invalid("alpha accounting overflows"))
-}
-
-/// Builds a hash-bound coverage page for an outline source.
-pub(super) fn page(
-    path: &str,
-    source: &[u8],
-    coverage: Box<[u8]>,
-    side: u32,
-) -> Result<FontTexturePage, FontCompileError> {
-    Ok(FontTexturePage {
-        source_path: path.into(),
-        source_bytes: u32::try_from(source.len())
-            .map_err(|_| invalid("font source length overflows"))?,
-        source_sha256: Sha256::digest(source).into(),
-        pixels_sha256: Sha256::digest(&coverage).into(),
-        width: side,
-        height: side,
-        pixels: FontPixels::Coverage(coverage.into()),
-    })
 }
 
 #[cfg(test)]

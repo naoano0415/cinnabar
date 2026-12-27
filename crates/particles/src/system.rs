@@ -10,6 +10,8 @@ use super::{
     emitter::{Emitter, Outputs, ParticleSound, SpawnRequest},
     event_budget::{EventOverflows, MAX_QUEUED_SOUNDS},
     library::EffectLibrary,
+    material::ParticleMaterials,
+    particle::offset_exact,
     world::ParticleWorld,
 };
 
@@ -34,20 +36,6 @@ const MAX_FRAME_SECONDS: f32 = 0.25;
 /// existing emitter/particle totals, with strict `>` comparisons before spawn.
 const TERRAIN_EMITTER_LIMIT: usize = 20;
 const TERRAIN_PARTICLE_LIMIT: usize = 500;
-// Expand every alias from one coordinate/size pair, preserving append order.
-macro_rules! tile_variable_names {
-    ($($coordinate:literal, $size:literal);* $(;)?) => {
-        [$([concat!($coordinate, ".u"), concat!($coordinate, ".v"),
-            concat!($size, ".u"), concat!($size, ".v")]),*]
-    };
-}
-const TILE_VARIABLE_NAMES: [[&str; 4]; 5] = tile_variable_names! {
-    "emitter_texture_coordinate", "emitter_texture_size";
-    "emittertexturecoord", "emittertexturesize";
-    "dig_particle_texture_coordinate", "dig_particle_texture_size";
-    "ground_particle_texture_coordinate", "ground_particle_texture_size";
-    "surface_particle_texture_coordinate", "surface_particle_texture_size";
-};
 /// Process-unique identity of one particle world; emitter ids are only meaningful within it.
 #[derive(Debug)]
 struct Instance(u64);
@@ -88,11 +76,27 @@ impl ParticleSystem {
     /// Builds the system from the compiled carrier; effects parse eagerly.
     #[must_use]
     pub fn from_assets(assets: &RuntimeParticleAssets) -> Self {
+        Self::from_assets_with_materials(assets, ParticleMaterials::default())
+    }
+
+    /// Loads the catalog with the particle materials its resource packs declare.
+    #[must_use]
+    pub fn from_assets_with_materials(
+        assets: &RuntimeParticleAssets,
+        materials: ParticleMaterials,
+    ) -> Self {
         Self {
-            library: EffectLibrary::from_assets(assets),
+            library: EffectLibrary::from_assets(assets, materials),
             atlas: ParticleAtlas::from_assets(assets),
             ..Self::default()
         }
+    }
+
+    /// Drops every registered effect; those registered later read their materials from `materials`.
+    #[must_use]
+    pub fn with_materials(mut self, materials: ParticleMaterials) -> Self {
+        self.library = EffectLibrary::with_materials(materials);
+        self
     }
 
     /// Registers or overrides an effect from raw json (joined server packs).
@@ -103,6 +107,13 @@ impl ParticleSystem {
     #[must_use]
     pub fn has_effect(&self, name: &str) -> bool {
         self.resolve(name).is_some()
+    }
+
+    /// Queries the effect's own scripts read from the actor it plays on.
+    pub fn actor_queries(&self, name: &str) -> impl Iterator<Item = &crate::ActorQuery> {
+        self.resolve(name)
+            .into_iter()
+            .flat_map(|def| def.interner.actor_queries())
     }
 
     #[must_use]
@@ -132,6 +143,21 @@ impl ParticleSystem {
     #[must_use]
     pub fn emitter_count(&self) -> usize {
         self.emitters.len()
+    }
+
+    /// Number of single-particle actor effects that can start on this step.
+    pub fn actor_tick_slots(&self, dt: f32) -> usize {
+        if !dt.is_finite() || dt <= 1e-6 {
+            return 0;
+        }
+        MAX_LIVE_PARTICLES
+            .saturating_sub(self.live_particles().max(self.bookkeeping.tick_emitters()))
+    }
+
+    /// Whether the emitter slots shared by ordinary spawns are occupied.
+    #[must_use]
+    pub fn ordinary_emitters_full(&self) -> bool {
+        self.emitters.len() - self.bookkeeping.tick_emitters() >= MAX_EMITTERS
     }
 
     /// Removes every emitter and particle (dimension change, disconnect).
@@ -166,6 +192,43 @@ impl ParticleSystem {
     /// Starts an emitter; returns its id, or `None` when the effect is unknown, too far away,
     /// or the emitter table is full.
     pub fn spawn(&mut self, request: &SpawnRequest) -> Option<u64> {
+        self.spawn_with_source(request, None)
+    }
+
+    /// Starts an independent world-space spawn from an actor tick. Its pool shares the live
+    /// particle budget but does not compete for slots with packet and controller effects.
+    pub fn spawn_actor_tick(
+        &mut self,
+        request: &SpawnRequest,
+        runtime_id: u64,
+        spawn_revision: u64,
+    ) -> Option<u64> {
+        self.spawn_with_source(request, Some((runtime_id, spawn_revision)))
+    }
+
+    /// Stops world-space emitters from expired tick sources, allowing their particles to finish.
+    pub fn stop_retired_actor_ticks(&mut self, mut is_live: impl FnMut(u64, u64) -> bool) {
+        if self.bookkeeping.tick_emitters() == 0 {
+            return;
+        }
+        for emitter in &mut self.emitters {
+            if let Some((runtime_id, revision)) = emitter.tick_source
+                && !emitter.done
+                && !is_live(runtime_id, revision)
+            {
+                self.bookkeeping.edit(emitter, &mut self.atlas, |emitter| {
+                    emitter.done = true;
+                });
+            }
+        }
+    }
+
+    /// Resolves a spawn and admits it into the emitter pool for its source.
+    fn spawn_with_source(
+        &mut self,
+        request: &SpawnRequest,
+        tick_source: Option<(u64, u64)>,
+    ) -> Option<u64> {
         let def = match request.native_effect {
             Some(effect) => self.library.get_native(effect),
             None => self.resolve(&request.effect),
@@ -181,15 +244,21 @@ impl ParticleSystem {
             self.dropped_spawns += 1;
             return None;
         }
-        if self.emitters.len() >= MAX_EMITTERS {
-            // A full table drops its oldest emitter without shifting the rest.
-            if let Some(oldest) = self.emitters.pop_front() {
-                self.bookkeeping.remove(&oldest, &mut self.atlas);
-            }
+        let full = if tick_source.is_some() {
+            self.bookkeeping.tick_emitters() >= MAX_LIVE_PARTICLES
+        } else {
+            self.ordinary_emitters_full()
+        };
+        if full
+            && let Some(index) = self
+                .emitters
+                .iter()
+                .position(|emitter| emitter.tick_source.is_some() == tick_source.is_some())
+            && let Some(oldest) = self.emitters.remove(index)
+        {
+            self.bookkeeping.remove(&oldest, &mut self.atlas);
         }
-        // Only tile textures add variables; other requests are used as given.
-        let mut request = std::borrow::Cow::Borrowed(request);
-        let texture = self.resolve_texture(&def.texture, &mut request);
+        let texture = self.resolve_texture(&def.texture, request);
         self.next_id += 1;
         let id = self.next_id;
         let seed = request.seed
@@ -197,7 +266,8 @@ impl ParticleSystem {
             ^ id.wrapping_mul(0xD6E8_FEB8_6659_FD93)
             ^ u64::from(request.position[0].to_bits())
             ^ (u64::from(request.position[2].to_bits()) << 32);
-        let emitter = Emitter::new(id, def, texture, &request, seed);
+        let mut emitter = Emitter::new(id, def, texture, request, seed);
+        emitter.tick_source = tick_source;
         self.bookkeeping.insert(&emitter, &mut self.atlas);
         self.emitters.push_back(emitter);
         Some(id)
@@ -217,13 +287,8 @@ impl ParticleSystem {
         self.spawn(request)
     }
 
-    /// Resolves pixels and appends tile aliases after caller variables. Cosmetic sprites use
-    /// the request's tile like terrain and items but map UVs within it, so they add no aliases.
-    fn resolve_texture(
-        &mut self,
-        source: &TextureSource,
-        request: &mut std::borrow::Cow<'_, SpawnRequest>,
-    ) -> Placement {
+    /// Looks up or uploads the sprite before emitter initialization binds its UVs.
+    fn resolve_texture(&mut self, source: &TextureSource, request: &SpawnRequest) -> Placement {
         let fallback = self.atlas.fallback();
         match source {
             TextureSource::Path(path) => self.atlas.placement(path).unwrap_or(fallback),
@@ -236,19 +301,9 @@ impl ParticleSystem {
                 let Some(tile) = request.tile.as_ref() else {
                     return fallback;
                 };
-                let placement = self
-                    .atlas
+                self.atlas
                     .tile(tile.key, tile.size, &tile.pixels)
-                    .unwrap_or(fallback);
-                let [u, v, du, dv] = placement.normalized();
-                let variables = &mut request.to_mut().variables;
-                // Vanilla effects name the same tile rectangle several ways.
-                for names in TILE_VARIABLE_NAMES {
-                    for (name, value) in names.into_iter().zip([u, v, du, dv]) {
-                        variables.push((name.to_owned(), value));
-                    }
-                }
-                placement
+                    .unwrap_or(fallback)
             }
         }
     }
@@ -264,53 +319,61 @@ impl ParticleSystem {
             .collect()
     }
 
-    /// Updates each active actor-bound emitter once. A missing transform stops its emission;
-    /// its existing particles finish as usual.
+    /// Moves each actor-bound emitter once, to its exact offset from the position that `transform`
+    /// returns for its actor. A missing transform stops its emission and ends the particles that
+    /// live in the actor's space; others finish as usual.
     pub fn update_bound_emitters(
         &mut self,
-        mut transform: impl FnMut(u64, [f32; 3]) -> Option<([f32; 3], [[f32; 3]; 3])>,
+        mut transform: impl FnMut(u64) -> Option<([f32; 3], [[f32; 3]; 3])>,
     ) {
         for emitter in &mut self.emitters {
-            if emitter.done {
+            if !emitter.follows_actor() {
                 continue;
             }
             let Some((actor, offset)) = emitter.bound else {
                 continue;
             };
-            if let Some((position, basis)) = transform(actor, offset) {
-                emitter.pos = position;
-                emitter.basis = basis;
+            if let Some((position, basis)) = transform(actor) {
+                let (position, remainder) = offset_exact(position, [0.0; 3], offset);
+                emitter.place(position, remainder, basis);
             } else {
-                self.bookkeeping.edit(emitter, &mut self.atlas, |emitter| {
-                    emitter.done = true;
-                });
+                self.bookkeeping
+                    .edit(emitter, &mut self.atlas, Emitter::lose_actor);
             }
         }
     }
 
-    /// Updates placed attachments, retains pending ones, and stops removed actor lifetimes.
+    /// Updates placed attachments, retains pending ones, and stops those of removed actors as
+    /// [`Self::update_bound_emitters`] does.
     pub fn update_actor_attachments(
         &mut self,
         mut transform: impl FnMut(&super::actor::ActorAttachment) -> super::actor::ActorAttachmentUpdate,
     ) {
         for emitter in &mut self.emitters {
-            if emitter.done {
+            if !emitter.follows_actor() {
                 continue;
             }
             let Some(attachment) = &emitter.actor_attachment else {
                 continue;
             };
             match transform(attachment) {
-                super::actor::ActorAttachmentUpdate::Placed(transform, queries) => {
-                    emitter.pos = transform.position;
-                    emitter.basis = transform.basis;
+                super::actor::ActorAttachmentUpdate::Placed {
+                    transform,
+                    position_remainder,
+                    queries,
+                } => {
+                    let (position, remainder) = offset_exact(
+                        transform.position,
+                        position_remainder,
+                        attachment.world_offset,
+                    );
+                    emitter.place(position, remainder, transform.basis);
                     emitter.queries = queries;
                 }
                 super::actor::ActorAttachmentUpdate::Pending => {}
                 super::actor::ActorAttachmentUpdate::Removed => {
-                    self.bookkeeping.edit(emitter, &mut self.atlas, |emitter| {
-                        emitter.done = true;
-                    });
+                    self.bookkeeping
+                        .edit(emitter, &mut self.atlas, Emitter::lose_actor);
                 }
             }
         }
@@ -339,24 +402,35 @@ impl ParticleSystem {
     /// Finds an emitter by id. Spawning appends increasing ids and removal keeps order, so the
     /// table stays sorted by id.
     fn emitter(&self, id: u64) -> Option<&Emitter> {
-        let index = self.emitters.binary_search_by_key(&id, |e| e.id).ok()?;
-        self.emitters.get(index)
+        self.emitters.get(self.emitter_index(id)?)
     }
 
-    /// Moves an attached emitter; ignored once the emitter is gone.
-    pub fn set_transform(&mut self, id: u64, position: [f32; 3], basis: [[f32; 3]; 3]) {
-        if let Some(emitter) = self.emitters.iter_mut().find(|e| e.id == id) {
-            emitter.pos = position;
-            emitter.basis = basis;
+    /// The deque stays in ID order even when its oldest emitter is evicted.
+    fn emitter_index(&self, id: u64) -> Option<usize> {
+        self.emitters.binary_search_by_key(&id, |e| e.id).ok()
+    }
+
+    /// Moves an attached emitter; ignored once the emitter is gone. `remainder` is what 32-bit
+    /// rounding took from `position`.
+    pub fn set_transform(
+        &mut self,
+        id: u64,
+        position: [f32; 3],
+        remainder: [f32; 3],
+        basis: [[f32; 3]; 3],
+    ) {
+        if let Some(index) = self.emitter_index(id) {
+            self.emitters[index].place(position, remainder, basis);
         }
     }
 
     /// Stops an emitter from emitting; its live particles finish out.
     pub fn stop(&mut self, id: u64) {
-        if let Some(emitter) = self.emitters.iter_mut().find(|e| e.id == id) {
-            self.bookkeeping.edit(emitter, &mut self.atlas, |emitter| {
-                emitter.done = true;
-            });
+        if let Some(index) = self.emitter_index(id) {
+            self.bookkeeping
+                .edit(&mut self.emitters[index], &mut self.atlas, |emitter| {
+                    emitter.done = true;
+                });
         }
     }
 
@@ -368,11 +442,8 @@ impl ParticleSystem {
         let Some(view) = view else {
             return;
         };
-        if !view
-            .position
-            .iter()
-            .chain(&view.forward)
-            .all(|value| value.is_finite())
+        if !view.position.iter().all(|value| value.is_finite())
+            || !view.forward.iter().all(|value| value.is_finite())
             || !view.half_diagonal.is_finite()
             || view.half_diagonal <= 0.0
         {
@@ -382,20 +453,13 @@ impl ParticleSystem {
             return;
         };
         let cos_limit = view.cos_limit();
-        if emitter.particles.iter().any(|particle| {
-            let position = if emitter.def.emitter.local_position {
-                let offset = super::emitter::transform(&emitter.basis, particle.pos);
-                std::array::from_fn(|axis| emitter.pos[axis] + offset[axis])
-            } else {
-                particle.pos
-            };
-            super::draw::particle_may_draw(view, cos_limit, position)
+        if (0..emitter.particles.len()).any(|index| {
+            let (position, remainder) = emitter.world_position(index);
+            super::draw::particle_may_draw(view, cos_limit, view.relative(position, remainder))
         }) {
             return;
         }
-        if let Ok(index) = self
-            .emitters
-            .binary_search_by_key(&id, |emitter| emitter.id)
+        if let Some(index) = self.emitter_index(id)
             && let Some(emitter) = self.emitters.remove(index)
         {
             self.bookkeeping.remove(&emitter, &mut self.atlas);
@@ -406,6 +470,14 @@ impl ParticleSystem {
     /// drains this and resolves `event_name` against the sound catalog.
     pub fn take_sounds(&mut self) -> Vec<ParticleSound> {
         std::mem::take(&mut self.sounds)
+    }
+
+    /// Queues a sound beside the ones particle events raise, dropping the oldest past the bound.
+    pub fn push_sound(&mut self, sound: ParticleSound) {
+        self.accept_outputs(Outputs {
+            sounds: [sound].into(),
+            ..Outputs::default()
+        });
     }
 
     /// Advances every emitter by `dt` seconds against `world`.
@@ -473,15 +545,13 @@ impl ParticleSystem {
     /// Drops the oldest particles until the live count fits the budget.
     fn enforce_budget(&mut self) {
         let mut excess = self.live_particles().saturating_sub(MAX_LIVE_PARTICLES);
-        while excess > 0 {
-            let Some(victim) = self
-                .emitters
-                .iter_mut()
-                .filter(|e| !e.particles.is_empty())
-                .min_by_key(|e| e.id)
-            else {
-                return;
-            };
+        for victim in &mut self.emitters {
+            if excess == 0 {
+                break;
+            }
+            if victim.particles.is_empty() {
+                continue;
+            }
             let take = excess.min(victim.particles.len());
             self.bookkeeping.edit(victim, &mut self.atlas, |victim| {
                 victim.particles.drain(..take);
@@ -578,14 +648,13 @@ mod tests {
             .unwrap();
         system.tick(0.1, &EmptyWorld);
         system.update_actor_attachments(|_| ActorAttachmentUpdate::Pending);
-        system.update_actor_attachments(|_| {
-            ActorAttachmentUpdate::Placed(
-                ActorEmitterTransform {
-                    position: [2.0, 0.0, 0.0],
-                    basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                },
-                crate::Queries::default(),
-            )
+        system.update_actor_attachments(|_| ActorAttachmentUpdate::Placed {
+            transform: ActorEmitterTransform {
+                position: [2.0, 0.0, 0.0],
+                basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            },
+            position_remainder: [0.0; 3],
+            queries: crate::Queries::default(),
         });
         let count = system.live_particles();
         system.tick(0.1, &EmptyWorld);
@@ -601,6 +670,34 @@ mod tests {
             count,
             "removed lifetimes stop emission"
         );
+    }
+
+    #[test]
+    fn particles_in_actor_space_follow_a_finished_emitter_and_leave_with_the_actor() {
+        for (local, left) in [(true, 0), (false, 4)] {
+            let mut system = ParticleSystem::default();
+            let effect = EFFECT.replace(
+                "\"minecraft:emitter_rate_instant\"",
+                &format!(
+                    "\"minecraft:emitter_local_space\":{{\"position\":{local},\"rotation\":{local}}},\"minecraft:emitter_rate_instant\""
+                ),
+            );
+            assert!(system.register_effect(effect.as_bytes()));
+            let id = system
+                .spawn(&SpawnRequest {
+                    bound: Some((42, [0.0; 3])),
+                    ..request("burst", 0.0)
+                })
+                .unwrap();
+            system.tick(0.05, &EmptyWorld);
+            assert_eq!(system.live_particles(), 4);
+            system.stop(id);
+            let basis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            system.update_bound_emitters(|_| Some(([5.0, 0.0, 0.0], basis)));
+            assert_eq!(system.emitter(id).unwrap().pos[0] == 5.0, local);
+            system.update_bound_emitters(|_| None);
+            assert_eq!(system.live_particles(), left);
+        }
     }
 
     #[test]
@@ -621,17 +718,16 @@ mod tests {
                 ..request("burst", 0.0)
             })
             .unwrap();
-        system.update_actor_attachments(|_| {
-            ActorAttachmentUpdate::Placed(
-                ActorEmitterTransform {
-                    position: [2.0, 0.0, 0.0],
-                    basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                },
-                crate::Queries {
-                    is_in_water: 1.0,
-                    ..crate::Queries::default()
-                },
-            )
+        system.update_actor_attachments(|_| ActorAttachmentUpdate::Placed {
+            transform: ActorEmitterTransform {
+                position: [2.0, 0.0, 0.0],
+                basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            },
+            position_remainder: [0.0; 3],
+            queries: crate::Queries {
+                is_in_water: 1.0,
+                ..crate::Queries::default()
+            },
         });
         system.tick(0.1, &EmptyWorld);
         assert_eq!(system.emitters[0].queries.is_in_water, 1.0);
@@ -744,11 +840,14 @@ mod tests {
     /// Reproduces the host's previous allocate-and-find refresh for exact comparisons.
     fn old_bound_refresh(
         system: &mut ParticleSystem,
-        mut transform: impl FnMut(u64, [f32; 3]) -> Option<([f32; 3], [[f32; 3]; 3])>,
+        mut transform: impl FnMut(u64) -> Option<([f32; 3], [[f32; 3]; 3])>,
     ) {
         for (id, actor, offset) in system.bound_emitters() {
-            match transform(actor, offset) {
-                Some((position, basis)) => system.set_transform(id, position, basis),
+            match transform(actor) {
+                Some((position, basis)) => {
+                    let (position, remainder) = offset_exact(position, [0.0; 3], offset);
+                    system.set_transform(id, position, remainder, basis);
+                }
                 None => system.stop(id),
             }
         }
@@ -762,16 +861,16 @@ mod tests {
         old.stop(1);
         new.stop(1);
         let mut visited = Vec::new();
-        let transform = |actor, offset: [f32; 3]| {
+        let transform = |actor| {
             (actor != 2).then_some((
-                [offset[0] + actor as f32, offset[1], offset[2]],
+                [actor as f32, 0.0, 0.0],
                 [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
             ))
         };
         old_bound_refresh(&mut old, transform);
-        new.update_bound_emitters(|actor, offset| {
+        new.update_bound_emitters(|actor| {
             visited.push(actor);
-            transform(actor, offset)
+            transform(actor)
         });
         assert_eq!(visited, [1, 2, 3]);
         for (old, new) in old.emitters.iter().zip(&new.emitters) {
@@ -799,9 +898,9 @@ mod tests {
             assert_eq!(old_draw.add, new_draw.add);
         }
         visited.clear();
-        new.update_bound_emitters(|actor, offset| {
+        new.update_bound_emitters(|actor| {
             visited.push(actor);
-            transform(actor, offset)
+            transform(actor)
         });
         assert_eq!(visited, [1, 3]);
     }
@@ -809,9 +908,9 @@ mod tests {
     #[test]
     #[ignore = "benchmark"]
     fn frame_cost_bench_bound_particle_emitters_768() {
-        let transform = |actor, offset: [f32; 3]| {
+        let transform = |actor| {
             Some((
-                [offset[0] + actor as f32, offset[1], offset[2]],
+                [actor as f32, 0.0, 0.0],
                 [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             ))
         };
@@ -856,7 +955,7 @@ mod tests {
         request.basis = Some([[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]);
         system.spawn(&request).unwrap();
         system.tick(0.01, &EmptyWorld);
-        assert_eq!(system.emitters[0].world_position(0), [0.0, 0.0, -1.0]);
+        assert_eq!(system.emitters[0].world_position(0).0, [0.0, 0.0, -1.0]);
     }
 
     #[test]

@@ -4,17 +4,17 @@ use crate::{
     core_process::{CoreCommand, CoreSlot},
     local_address,
     session::Session,
-    terrain,
 };
 use anyhow::{Context, Result, bail, ensure};
-use client_session::{MAX_TRANSFER_CHAIN_HOPS, SessionTransferTarget};
+use client_session::{MAX_TRANSFER_CHAIN_HOPS, SessionTransferTarget, connection::core_target};
 use developer_control::protocol::{Command, InputCommand};
 use gameplay::movement::PhysicsCollisionRegistries;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
 pub struct Client {
-    physics: PhysicsCollisionRegistries,
+    /// Tables of the last joined server's block ID mode; none before the first world.
+    physics: Option<PhysicsCollisionRegistries>,
     root: PathBuf,
     // Dropped before the core, so the server hears the player leave.
     session: Option<Session>,
@@ -27,9 +27,9 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(root: PathBuf, core: CoreCommand) -> Result<Self> {
-        Ok(Self {
-            physics: terrain::registries()?,
+    pub fn new(root: PathBuf, core: CoreCommand) -> Self {
+        Self {
+            physics: None,
             root,
             core: CoreSlot::new(core),
             session: None,
@@ -37,7 +37,7 @@ impl Client {
             transfers_left: 0,
             ticks: 0,
             failure: None,
-        })
+        }
     }
 
     /// Client ticks run so far, across sessions.
@@ -53,7 +53,7 @@ impl Client {
     /// The snapshot of the current session, if there is one.
     pub fn state(&self) -> Value {
         match &self.session {
-            Some(session) => session.state(&self.physics),
+            Some(session) => session.state(self.physics.as_ref()),
             None => json!({"in_world":false, "session_active":false, "driven":false}),
         }
     }
@@ -77,7 +77,7 @@ impl Client {
                 let address = local_address::parse(&address)?;
                 self.failure = None;
                 self.transfers_left = MAX_TRANSFER_CHAIN_HOPS;
-                self.join(address.to_string())?;
+                self.join(address.to_string(), false)?;
             }
             Command::Disconnect => {
                 self.session = None;
@@ -102,7 +102,7 @@ impl Client {
                     .session
                     .as_mut()
                     .context("no active session")?
-                    .command(command, &self.physics);
+                    .command(command, self.physics.as_ref());
             }
         }
         Ok(json!({}))
@@ -145,14 +145,15 @@ impl Client {
             .transfers_left
             .checked_sub(1)
             .context("server transfer limit reached")?;
-        self.join(address.to_string())
+        self.join(address.to_string(), true)
     }
 
     /// Starts a session at `address` on the shared core, carrying nothing over from the last.
-    fn join(&mut self, address: String) -> Result<()> {
+    fn join(&mut self, address: String, requires_server_trust: bool) -> Result<()> {
         self.session = None;
         self.generation += 1;
-        let core = self.core.select(&self.root, &address)?;
+        let target = core_target(&address, requires_server_trust);
+        let core = self.core.select(&self.root, &target)?;
         self.session = Some(Session::start(core, address, self.generation)?);
         Ok(())
     }

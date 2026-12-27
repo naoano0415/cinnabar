@@ -30,7 +30,7 @@ struct Scene {
     resolved: wgpu::Texture,
 }
 
-fn scene(gpu: &wgpu::Device, queue: &wgpu::Queue) -> Scene {
+fn scene(gpu: &wgpu::Device, queue: &wgpu::Queue, format: TextureFormat) -> Scene {
     let size = wgpu::Extent3d {
         width: SIDE,
         height: SIDE,
@@ -42,9 +42,10 @@ fn scene(gpu: &wgpu::Device, queue: &wgpu::Queue) -> Scene {
         mip_level_count: 1,
         sample_count: 2,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: format.remove_srgb_suffix(),
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+        texture_binding_view_dimension: None,
+        view_formats: &[format],
     });
     let resolved = gpu.create_texture(&wgpu::TextureDescriptor {
         label: Some("resolved scene"),
@@ -52,8 +53,9 @@ fn scene(gpu: &wgpu::Device, queue: &wgpu::Queue) -> Scene {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let module = gpu.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -80,7 +82,7 @@ fn scene(gpu: &wgpu::Device, queue: &wgpu::Queue) -> Scene {
             entry_point: Some("samples"),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: format.remove_srgb_suffix(),
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -90,7 +92,7 @@ fn scene(gpu: &wgpu::Device, queue: &wgpu::Queue) -> Scene {
     });
     let encoded = samples.create_view(&Default::default());
     let linear = samples.create_view(&wgpu::TextureViewDescriptor {
-        format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+        format: Some(format),
         ..Default::default()
     });
     let resolved_view = resolved.create_view(&Default::default());
@@ -130,6 +132,7 @@ fn scene(gpu: &wgpu::Device, queue: &wgpu::Queue) -> Scene {
 fn composite(
     gpu: &wgpu::Device,
     queue: &wgpu::Queue,
+    format: TextureFormat,
     entry: &str,
     ui: &wgpu::TextureView,
     scene: &[(u32, &wgpu::TextureView)],
@@ -155,7 +158,7 @@ fn composite(
             entry_point: Some(entry),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                format,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -186,8 +189,9 @@ fn composite(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let view = output.create_view(&Default::default());
@@ -210,34 +214,20 @@ fn composite(
     output
 }
 
-/// Compositing over the scene's samples through the device's tabulated resolve writes the same
-/// bytes as resolving the scene with a render pass and compositing over the resolved texture,
-/// under empty, translucent and opaque UI alike.
 /// A GPU fixture that can build the resolve table, or `None` after naming what is missing.
-fn two_sample_fixture(name: &str) -> Option<crate::gpu_snapshot::Gpu> {
+fn two_sample_fixture(name: &str, format: TextureFormat) -> Option<crate::gpu_snapshot::Gpu> {
     let (fixture, adapter) = crate::gpu_snapshot::Gpu::for_fixture_with_adapter(
         name,
         wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
         wgpu::Limits::default(),
     )?;
-    // The same capabilities `supported` requires before building the table.
-    let resolves_two_samples = |format| {
-        let flags = adapter.get_texture_format_features(format).flags;
-        flags.sample_count_supported(2)
-            && flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
-    };
     if !fixture
         .device
         .features()
         .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-        || ![
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-        ]
-        .into_iter()
-        .all(resolves_two_samples)
+        || !resolve_flags(&adapter, format).sample_count_supported(2)
     {
-        eprintln!("missing fixture: two-sample render targets for the resolve table");
+        eprintln!("missing fixture: two-sample {format:?} render targets for the resolve table");
         return None;
     }
     Some(fixture)
@@ -245,13 +235,23 @@ fn two_sample_fixture(name: &str) -> Option<crate::gpu_snapshot::Gpu> {
 
 #[test]
 fn fused_composite_matches_resolving_then_compositing() {
-    let Some(fixture) = two_sample_fixture("tabulated two-sample resolve") else {
+    for format in render_scene::SCENE_FORMATS
+        .into_iter()
+        .filter(TextureFormat::has_srgb_suffix)
+    {
+        compare_resolve(format);
+    }
+}
+
+/// Compares the real fixed-function resolve with the table for one channel layout.
+fn compare_resolve(format: TextureFormat) {
+    let Some(fixture) = two_sample_fixture("tabulated two-sample resolve", format) else {
         return;
     };
     let (gpu, queue) = (&fixture.device, &fixture.queue);
-    let table =
-        table(&RenderDevice::from(gpu.clone()), queue).expect("the resolve table allocates");
-    let scene = scene(gpu, queue);
+    let table = table(&RenderDevice::from(gpu.clone()), queue, format)
+        .expect("the resolve table allocates");
+    let scene = scene(gpu, queue, format);
     let ui_pixels: Vec<u8> = (0..SIDE * SIDE)
         .flat_map(|pixel| match pixel % 3 {
             0 => [0, 0, 0, 0],
@@ -274,6 +274,7 @@ fn fused_composite_matches_resolving_then_compositing() {
                 dimension: wgpu::TextureDimension::D2,
                 format: crate::ui_render::composite::UI_LAYER_FORMAT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
@@ -282,10 +283,18 @@ fn fused_composite_matches_resolving_then_compositing() {
         .create_view(&Default::default());
     let resolved = scene.resolved.create_view(&Default::default());
     let samples = scene.samples.create_view(&Default::default());
-    let ordered = composite(gpu, queue, "composite_fragment", &ui, &[(1, &resolved)]);
+    let ordered = composite(
+        gpu,
+        queue,
+        format,
+        "composite_fragment",
+        &ui,
+        &[(1, &resolved)],
+    );
     let fused = composite(
         gpu,
         queue,
+        format,
         "fused_composite_fragment",
         &ui,
         &[(3, &samples), (4, &table)],
@@ -318,11 +327,59 @@ fn build_world(fixture: &crate::gpu_snapshot::Gpu, msaa: Msaa) -> (World, Entity
     world.insert_resource(RenderDevice::from(fixture.device.clone()));
     world.insert_resource(RenderQueue::new(fixture.queue.clone()));
     world.insert_resource(ResolveLutBuilder {
-        supported: true,
-        failed: Default::default(),
+        pending: vec![(render_scene::SCENE_COLOR_FORMAT, Pending::default())],
     });
     let view = world.spawn(msaa).id();
     (world, view)
+}
+
+/// Executes worker scopes on the fixture thread for thread-local GPU fault injection.
+fn advance(
+    pending: &mut Pending,
+    device: &RenderDevice,
+    queue: &wgpu::Queue,
+) -> Option<wgpu::TextureView> {
+    let pool = bevy::tasks::TaskPoolBuilder::new().num_threads(0).build();
+    pending.advance(device, queue, || {
+        let device = device.clone();
+        let task =
+            pool.spawn_local(async move { prepare(&device, render_scene::SCENE_COLOR_FORMAT) });
+        pool.with_local_executor(|executor| assert!(executor.try_tick()));
+        task
+    })
+}
+
+#[test]
+fn a_two_sample_view_is_required_and_pending_work_keeps_the_plain_resolve() {
+    use bevy::ecs::system::RunSystemOnce;
+    let Some(fixture) =
+        two_sample_fixture("pending resolve table", render_scene::SCENE_COLOR_FORMAT)
+    else {
+        return;
+    };
+    let (mut world, view) = build_world(&fixture, Msaa::Off);
+    world.run_system_once(build).unwrap();
+    assert!(
+        world.resource::<ResolveLutBuilder>().pending[0]
+            .1
+            .task
+            .is_none()
+    );
+    let pool = bevy::tasks::TaskPoolBuilder::new().num_threads(0).build();
+    world.resource_mut::<ResolveLutBuilder>().pending[0].1.task =
+        Some(pool.spawn_local(async { None }));
+    world.entity_mut(view).insert(Msaa::Sample2);
+    world.run_system_once(build).unwrap();
+    assert!(!world.contains_resource::<ResolveLut>());
+    assert!(
+        world.resource::<ResolveLutBuilder>().pending[0]
+            .1
+            .task
+            .is_some()
+    );
+    pool.with_local_executor(|executor| assert!(executor.try_tick()));
+    world.run_system_once(build).unwrap();
+    assert!(world.resource::<ResolveLutBuilder>().pending[0].1.wait > 0);
 }
 
 /// The table allocates nothing until a two-sample view needs it, and a build or submission
@@ -331,13 +388,16 @@ fn build_world(fixture: &crate::gpu_snapshot::Gpu, msaa: Msaa) -> (World, Entity
 /// nothing.
 #[test]
 fn the_table_waits_for_a_two_sample_view_and_survives_a_failed_build_or_submission() {
-    use bevy::ecs::system::RunSystemOnce;
     use std::{cell::Cell, rc::Rc};
-    let Some(fixture) = two_sample_fixture("lazily built two-sample resolve table") else {
+    let Some(fixture) = two_sample_fixture(
+        "lazily built two-sample resolve table",
+        render_scene::SCENE_COLOR_FORMAT,
+    ) else {
         return;
     };
     for failing in [BUILD_LABEL, SUBMIT_LABEL] {
-        let (mut world, view) = build_world(&fixture, Msaa::Off);
+        let device = RenderDevice::from(fixture.device.clone());
+        let mut pending = Pending::default();
         let attempts = Rc::new(Cell::new(0));
         let counted = attempts.clone();
         let _failure = crate::gpu_allocation::inject(move |label, _| {
@@ -346,26 +406,19 @@ fn the_table_waits_for_a_two_sample_view_and_survives_a_failed_build_or_submissi
             fails
         });
         SUBMITTED.set(0);
-        world.run_system_once(build).unwrap();
-        assert_eq!(attempts.get(), 0, "no table while anti-aliasing is off");
-        world.entity_mut(view).insert(Msaa::Sample2);
-        world.run_system_once(build).unwrap();
-        assert_eq!(attempts.get(), 1, "a two-sample view builds the table");
-        assert!(
-            !world.contains_resource::<ResolveLut>(),
-            "a failed {failing} leaves the plain resolve"
-        );
+        assert!(advance(&mut pending, &device, &fixture.queue).is_none());
+        assert_eq!(attempts.get(), 1);
         if failing == BUILD_LABEL {
             assert_eq!(SUBMITTED.get(), 0, "a failed build submits nothing");
         }
         for _ in 0..16 {
-            world.run_system_once(build).unwrap();
+            assert!(advance(&mut pending, &device, &fixture.queue).is_none());
         }
         assert!(
             attempts.get() > 1,
             "the build retries after a failed {failing}"
         );
-        assert!(!world.contains_resource::<ResolveLut>());
+        assert!(pending.failures > 1);
     }
 }
 
@@ -374,8 +427,10 @@ fn the_table_waits_for_a_two_sample_view_and_survives_a_failed_build_or_submissi
 /// with nothing submitted, and the retried build succeeds once the error is gone.
 #[test]
 fn an_error_at_any_build_step_keeps_the_plain_resolve_until_a_clean_retry() {
-    use bevy::ecs::system::RunSystemOnce;
-    let Some(fixture) = two_sample_fixture("two-sample resolve table build steps") else {
+    let Some(fixture) = two_sample_fixture(
+        "two-sample resolve table build steps",
+        render_scene::SCENE_COLOR_FORMAT,
+    ) else {
         return;
     };
     for step in [
@@ -387,13 +442,14 @@ fn an_error_at_any_build_step_keeps_the_plain_resolve_until_a_clean_retry() {
         Step::Passes,
         Step::Finish,
     ] {
-        let (mut world, _) = build_world(&fixture, Msaa::Sample2);
+        let device = RenderDevice::from(fixture.device.clone());
+        let mut pending = Pending::default();
         SUBMITTED.set(0);
         FAULT_AFTER.set(Some(step));
-        world.run_system_once(build).unwrap();
+        let result = advance(&mut pending, &device, &fixture.queue);
         FAULT_AFTER.set(None);
         assert!(
-            !world.contains_resource::<ResolveLut>(),
+            result.is_none(),
             "an error after {step:?} leaves the plain resolve"
         );
         assert_eq!(
@@ -401,14 +457,8 @@ fn an_error_at_any_build_step_keeps_the_plain_resolve_until_a_clean_retry() {
             0,
             "an error after {step:?} submits nothing"
         );
-        for _ in 0..16 {
-            if world.contains_resource::<ResolveLut>() {
-                break;
-            }
-            world.run_system_once(build).unwrap();
-        }
         assert!(
-            world.contains_resource::<ResolveLut>(),
+            (0..16).any(|_| advance(&mut pending, &device, &fixture.queue).is_some()),
             "the build after an error at {step:?} recovers"
         );
         assert_eq!(SUBMITTED.get(), 1);

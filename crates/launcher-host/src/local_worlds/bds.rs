@@ -20,8 +20,9 @@ use super::{
     Cancel, create_private_dir,
     docker::DOCKER,
     junction::create_world_link,
+    local_terrain::Bridge,
     ports::{LOCAL_SERVER_HOST, bds_udp_mapping, free_bds_port, lan_address, loopback},
-    process::{ExitHook, HostGrant, Instance, Launch, Process, Runner, StartSpec, launch},
+    process::{ExitHook, HostGrant, Instance, Launch, LineTap, Process, Runner, StartSpec, launch},
     provision::{Provisioner, RuntimeKind, install_dir},
     store::LEVEL_DIR,
     world::{WorldError, failed, wire_name},
@@ -87,6 +88,34 @@ impl BdsRunner {
             translation: None,
         }
     }
+
+    /// Readies the world in `level` to answer the mods the player allows, or to run without the
+    /// companion that does. A world whose companion cannot be readied still opens.
+    fn prepare_terrain(
+        &self,
+        spec: &StartSpec,
+        install: &Path,
+        level: &Path,
+        properties: &str,
+    ) -> Result<Option<Arc<Bridge>>, WorldError> {
+        if self.translation.is_some() {
+            return Ok(None);
+        }
+        let id = &spec.world.id;
+        let terrain = spec
+            .local_terrain
+            .prepare(id, level)
+            .unwrap_or_else(|error| {
+                tracing::warn!("local world {id}: terrain companion unavailable: {error}");
+                None
+            });
+        if terrain.is_some() {
+            // The companion answers through the content log.
+            let logged = format!("{properties}content-log-console-output-enabled=true\n");
+            write_properties(install, &logged)?;
+        }
+        Ok(terrain)
+    }
 }
 
 impl Runner for BdsRunner {
@@ -108,14 +137,13 @@ impl Runner for BdsRunner {
         let link = install.join(WORLDS_DIR).join(&spec.world.id);
         link_world(&link, &world_dir)?;
         let properties = server_properties(spec, port, max_players, self.lan_visible);
-        if let Err(error) = write_private(&install.join(PROPERTIES_FILE), properties.as_bytes())
-            .map_err(|error| failed(format!("write server.properties: {error}")))
+        if let Err(error) = write_properties(install, &properties)
             .and_then(|()| write_host_permissions(install, spec.host_xuid.as_deref()))
         {
             unlink_world(&link);
             return Err(error);
         }
-        let run = |label: &str| {
+        let run = |label: &str, terrain: Option<Arc<Bridge>>| {
             let (mut command, code_cache) = match &self.translation {
                 Some(translation) => {
                     let (command, used) =
@@ -143,6 +171,9 @@ impl Runner for BdsRunner {
                     // generation is settled before the final run chooses its mode.
                     on_exit: code_cache
                         .map(|used| Box::new(move |ending| used.finish(ending)) as ExitHook),
+                    tap: terrain.map(|terrain| {
+                        Box::new(move |line: &str| terrain.observe(line)) as LineTap
+                    }),
                 },
                 cancel,
             )
@@ -150,20 +181,26 @@ impl Runner for BdsRunner {
         let id = &spec.world.id;
         let created = timed_create(id, || {
             create_world(&world_dir, || {
-                let process = run("bds create")?;
+                let process = run("bds create", None)?;
                 Ok(move || process.stop(super::process::SAVE_BUDGET))
             })
         });
-        if let Err(error) = created.and_then(|created| {
+        let configured = created.and_then(|created| {
             let fresh = created || spec.options_unapplied;
             timed("bds configure", id, || {
                 super::level_dat::configure(&spec.world, &world_dir, fresh)
             })
-        }) {
-            unlink_world(&link);
-            return Err(error);
-        }
-        let launched = timed("bds final run", id, || run("bds"));
+        });
+        let terrain = match configured
+            .and_then(|()| self.prepare_terrain(spec, install, &world_dir, &properties))
+        {
+            Ok(terrain) => terrain,
+            Err(error) => {
+                unlink_world(&link);
+                return Err(error);
+            }
+        };
+        let launched = timed("bds final run", id, || run("bds", terrain.clone()));
         let process = match launched {
             Ok(process) => process,
             Err(error) => {
@@ -171,6 +208,11 @@ impl Runner for BdsRunner {
                 return Err(error);
             }
         };
+        if let Some(terrain) = terrain
+            && let Err(error) = terrain.serve(Arc::clone(&process))
+        {
+            tracing::warn!("local world {id}: cannot serve terrain queries: {error}");
+        }
         let instance = Arc::new(BdsInstance {
             process,
             install: install.to_path_buf(),
@@ -350,11 +392,30 @@ pub(crate) fn server_properties(
     max_players: u32,
     lan_visible: bool,
 ) -> String {
+    local_properties(
+        spec,
+        port,
+        max_players,
+        lan_visible,
+        &spec.world.name,
+        bds_udp_mapping(port, port, max_players),
+    )
+}
+
+/// Both servers read the same world options but accept different MOTDs and UDP mappings.
+pub(super) fn local_properties(
+    spec: &StartSpec,
+    port: u16,
+    max_players: u32,
+    lan_visible: bool,
+    server_name: &str,
+    udp_ports: String,
+) -> String {
     let world = &spec.world;
     let (view, _) = view_and_tick(spec);
     let mut properties = String::new();
     for (key, value) in [
-        ("server-name", sanitize_property(&world.name)),
+        ("server-name", sanitize_property(server_name)),
         ("gamemode", wire_name(world.game_mode)),
         ("force-gamemode", FORCE_GAME_MODE.to_string()),
         ("difficulty", wire_name(world.difficulty)),
@@ -363,7 +424,7 @@ pub(crate) fn server_properties(
         ("allow-list", "false".to_owned()),
         ("server-port", port.to_string()),
         ("server-ip", LOCAL_SERVER_HOST.to_owned()),
-        ("server-udp-ports", bds_udp_mapping(port, port, max_players)),
+        ("server-udp-ports", udp_ports),
         ("level-name", world.id.clone()),
         ("level-seed", world.seed.to_string()),
         ("level-type", level_type(world.generator).to_owned()),
@@ -380,6 +441,12 @@ pub(crate) fn server_properties(
         let _ = writeln!(properties, "{key}={value}");
     }
     properties
+}
+
+/// Replaces the server configuration before launch.
+pub(super) fn write_properties(install: &Path, properties: &str) -> Result<(), WorldError> {
+    write_private(&install.join(PROPERTIES_FILE), properties.as_bytes())
+        .map_err(|error| failed(format!("write server.properties: {error}")))
 }
 
 /// BDS's operator list in the install, keyed by XUID.
@@ -441,8 +508,9 @@ pub(crate) fn option_properties(spec: &StartSpec) -> Vec<(&'static str, String)>
         .collect()
 }
 
-/// BDS console commands that make the running server match `world` after `update` changed it.
-/// Settings BDS reads only at startup, the default game mode among them, yield none.
+/// Console commands that make the running server match `world` after `update` changed it; both
+/// servers take the same ones. Settings read only at startup, the default game mode among them,
+/// yield none.
 pub(crate) fn live_commands(world: &World, update: &WorldUpdate) -> Vec<String> {
     let options = &world.options;
     let mut commands = Vec::new();
@@ -450,10 +518,11 @@ pub(crate) fn live_commands(world: &World, update: &WorldUpdate) -> Vec<String> 
         commands.push(format!("difficulty {}", wire_name(world.difficulty)));
     }
     let changed = |id: O| {
-        update
-            .options
-            .as_ref()
-            .is_some_and(|changes| changes.get(id).is_some())
+        id.supported_by(world.backend)
+            && update
+                .options
+                .as_ref()
+                .is_some_and(|changes| changes.get(id).is_some())
     };
     // Cheats first, so the rules they gate apply after them.
     for &id in O::ALL.iter().filter(|&&id| changed(id)) {
@@ -494,7 +563,10 @@ pub(crate) fn live_commands(world: &World, update: &WorldUpdate) -> Vec<String> 
                     Control::Number { .. } => options.get(id).to_string(),
                 },
             )),
-            (_, Storage::Level(_) | Storage::Property(..) | Storage::Combined) => {}
+            (
+                _,
+                Storage::Level(_) | Storage::Property(..) | Storage::Combined | Storage::Config,
+            ) => {}
         }
     }
     commands.dedup();

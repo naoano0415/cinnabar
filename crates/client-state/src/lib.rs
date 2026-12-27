@@ -56,7 +56,12 @@ pub struct ScreenFocus {
     pub absorbs_input: bool,
     /// The UI's cursor request, absent when there is no UI runtime.
     pub steals_mouse: Option<bool>,
+    /// Whether the top screen draws its own cursor in the OS pointer's place.
+    pub draws_cursor: bool,
 }
+
+/// Each frame replaces it whole from the open menu and UI, with or without a session.
+impl session_scope::ProcessScoped for ScreenFocus {}
 
 /// Menu-configured controls sampled by the shell for gameplay consumers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Resource)]
@@ -97,10 +102,12 @@ pub struct DrivenInput;
 pub struct ConsentInput(pub bool);
 
 /// A join requested by the menu and consumed by the session controller.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct JoinIntent {
     pub address: String,
     pub auth_cache: Option<std::path::PathBuf>,
+    /// A transfer or invite chose this server, even if the player retries it.
+    pub requires_server_trust: bool,
     /// Joins the launcher core's opened local world instead of the address.
     pub local_world: bool,
 }

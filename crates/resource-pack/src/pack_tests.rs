@@ -53,12 +53,13 @@ fn stack(packs: Vec<ValidatedPack>, rejections: &[PackRejection]) -> ValidatedPa
 
 /// An archive whose language file is encrypted under [`FILE_KEY`], listed by an encrypted index.
 fn encrypted_archive() -> Vec<u8> {
+    encrypted_language(b"a=secret".to_vec())
+}
+
+/// Encrypts the supplied language file and its key index.
+fn encrypted_language(mut lang: Vec<u8>) -> Vec<u8> {
     let index = format!(r#"{{"content":[{{"path":"texts/en_US.lang","key":"{FILE_KEY}"}}]}}"#);
-    let mut contents = vec![0u8; 256];
-    let mut body = index.into_bytes();
-    crate::crypto::tests::encrypt(PACK_KEY, &mut body);
-    contents.extend_from_slice(&body);
-    let mut lang = b"a=secret".to_vec();
+    let contents = crate::crypto::tests::encrypted_index(PACK_KEY, index.as_bytes());
     crate::crypto::tests::encrypt(FILE_KEY.as_bytes(), &mut lang);
     zip_files(&[("contents.json", &contents), ("texts/en_US.lang", &lang)])
 }
@@ -136,6 +137,41 @@ fn concurrent_subscribers_share_encrypted_reads_and_fingerprints() {
             .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_rayon_readers_share_one_large_encrypted_file() {
+    let plain = vec![b'x'; 128 * 1024 + 1];
+    let pack = admit(
+        encrypted_language(plain.clone()),
+        "",
+        ContentKey::new(PACK_KEY),
+    );
+    let entry = Arc::clone(&pack.entry("texts/en_US.lang").unwrap().cached);
+    // FIFO forces a nested join under the file lock to run its queued sibling read first.
+    #[expect(deprecated, reason = "scope_fifo cannot order rayon::join jobs")]
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .breadth_first()
+        .build()
+        .unwrap();
+    let start = std::sync::Barrier::new(pool.current_num_threads());
+    let (done, results) = std::sync::mpsc::channel();
+    pool.spawn_broadcast(move |_| {
+        start.wait();
+        let read = || pack.read_shared("texts/en_US.lang", MAX_FILE_BYTES);
+        let _ = done.send(rayon::join(read, read));
+    });
+    for _ in 0..pool.current_num_threads() {
+        let (left, right) = results
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("nested encrypted reads must complete");
+        let bytes = left.unwrap().unwrap();
+        assert_eq!(bytes.as_ref(), plain.as_slice());
+        assert!(Arc::ptr_eq(&bytes, &right.unwrap().unwrap()));
+    }
+    assert_eq!(entry.reads.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -269,6 +305,31 @@ fn stack_layers_and_composed_clones_share_the_admission_budget() {
     }
 }
 
+#[test]
+fn cold_reload_checks_only_the_requested_entry_and_keeps_archive_hashes_lazy() {
+    let a = admit(zip_files(&[("a.txt", b"a"), ("extra.bin", b"1")]), "", None);
+    let b = admit(zip_files(&[("a.txt", b"a"), ("extra.bin", b"2")]), "", None);
+    assert!(a.known_same_reads(&a.clone()));
+    assert!(!a.known_same_reads(&b));
+    let different = stack(vec![admit(zip_files(&[("b.txt", b"b")]), "", None)], &[]);
+    assert!(!stack(vec![a.clone()], &[]).same_contents(&different));
+    assert_eq!(different.packs()[0].content_hash.computations(), 0);
+    assert_eq!(
+        a.file_fingerprint_with_limit("A.TXT", 1),
+        b.file_fingerprint_with_limit("a.txt", 1)
+    );
+    for pack in [&a, &b] {
+        assert_eq!(pack.content_hash.computations(), 0);
+        assert_eq!(
+            pack.files["extra.bin"]
+                .cached
+                .reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+}
+
 // Separately received copies of one archive read identically, so either may stand for the other.
 #[test]
 fn separately_admitted_copies_of_one_archive_have_the_same_contents() {
@@ -324,7 +385,9 @@ fn any_observable_difference_makes_stacks_differ() {
 fn a_different_file_key_makes_the_same_bytes_differ() {
     let reference = admit(encrypted_archive(), "", ContentKey::new(PACK_KEY));
     let mut rekeyed = admit(encrypted_archive(), "", ContentKey::new(PACK_KEY));
-    rekeyed.keys = Arc::from([ContentKey::new(b"vutsrqponmlkjihgfedcba9876543210").unwrap()]);
+    rekeyed.keys = Arc::new(vec![
+        ContentKey::new(b"vutsrqponmlkjihgfedcba9876543210").unwrap(),
+    ]);
     assert_ne!(
         reference.read_file("texts/en_US.lang").unwrap(),
         rekeyed.read_file("texts/en_US.lang").unwrap()
@@ -521,8 +584,12 @@ fn keyed_jsonc_reads_keep_the_previous_plaintext_selection() {
 fn compile_identity_tracks_admitted_paths_and_is_stable_across_admissions() {
     let bytes = zip_files(&[("a.txt", b"a"), ("b.txt", b"b")]);
     let original = admit(bytes.clone(), "", None);
+    let clone = original.clone();
+    assert!(clone.compile_identity.get().is_none());
+    let identity = original.compile_identity();
+    assert_eq!(clone.compile_identity.get(), Some(&identity));
+    assert_eq!(identity, admit(bytes.clone(), "", None).compile_identity());
     let mut changed = admit(bytes.clone(), "", None);
-    assert_eq!(original.compile_identity(), changed.compile_identity());
     changed.files.remove("a.txt");
     assert_ne!(original.compile_identity(), changed.compile_identity());
     let mut reordered = admit(bytes, "", None);
@@ -569,4 +636,119 @@ fn released_reads_free_their_payloads_and_inflate_again_with_the_same_hash() {
             .unwrap(),
         <[u8; 32]>::from(sha2::Sha256::digest(b"aaaa"))
     );
+}
+
+/// One pack of `id` at `version` whose files are `files`, as a stack of its own.
+#[cfg(feature = "handoff")]
+fn offered(
+    id: u128,
+    version: [u32; 3],
+    subpack: &str,
+    files: &[(&str, &[u8])],
+) -> std::sync::Arc<ValidatedPackStack> {
+    let id = Uuid::from_u128(id);
+    let manifest = format!(
+        r#"{{"format_version":2,"header":{{"uuid":"{id}","version":{version:?}}},"modules":[{{"type":"resources"}}],"subpacks":[{{"folder_name":"high","name":"High","memory_tier":1}}]}}"#
+    );
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let manifest = std::iter::once(("manifest.json", manifest.as_bytes()));
+    for (path, bytes) in manifest.chain(files.iter().copied()) {
+        writer
+            .start_file(path, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    crate::validate_handoff(protocol::ResourcePackHandoff::from_archives(vec![
+        protocol::ResourcePackArchive::unencrypted(
+            id,
+            version.map(|part| part.to_string()).join("."),
+            subpack.into(),
+            writer.finish().unwrap().into_inner(),
+        ),
+    ]))
+}
+
+/// The text the top layer of `path` holds.
+#[cfg(feature = "handoff")]
+fn top_text(stack: &ValidatedPackStack, path: &str) -> String {
+    let mut layers = stack.packs().iter().rev();
+    let bytes = layers.find_map(|pack| pack.read_file(path).unwrap());
+    String::from_utf8(bytes.unwrap().into_vec()).unwrap()
+}
+
+#[test]
+#[cfg(feature = "handoff")]
+fn an_installed_copy_takes_the_offered_packs_place_and_no_more() {
+    let base = offered(
+        1,
+        [1, 1, 31],
+        "",
+        &[("a.txt", b"server"), ("b.txt", b"server")],
+    );
+    let top = offered(2, [1, 0, 0], "", &[("b.txt", b"server top")]);
+    let server = ValidatedPackStack::compose(&base, &top).unwrap();
+    let files: &[(&str, &[u8])] = &[("a.txt", b"player"), ("b.txt", b"player")];
+    for (id, version, replaces) in [
+        (1, [1, 1, 31], true),
+        (1, [1, 1, 32], false),
+        (1, [1, 1, 30], false),
+        (3, [1, 1, 31], false),
+    ] {
+        let player = offered(id, version, "", files);
+        let stack = ValidatedPackStack::compose_session(&player, &server).unwrap();
+        let expected = if replaces { "player" } else { "server" };
+        assert_eq!(top_text(&stack, "a.txt"), expected, "{id} {version:?}");
+        assert_eq!(top_text(&stack, "b.txt"), "server top");
+        assert_eq!(stack.packs().len(), if replaces { 2 } else { 3 });
+        let own = stack.top_layers_of(&server);
+        assert!(
+            own.same_contents(&server),
+            "the server's layers stay its own"
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "handoff")]
+fn an_installed_copy_is_read_through_the_servers_subpack() {
+    let server = offered(1, [1, 0, 0], "high", &[("a.txt", b"server")]);
+    let files: &[(&str, &[u8])] = &[("a.txt", b"root"), ("subpacks/high/a.txt", b"high")];
+    let player = offered(1, [1, 0, 0], "", files);
+    let stack = ValidatedPackStack::compose_session(&player, &server).unwrap();
+    assert_eq!(top_text(&stack, "a.txt"), "high");
+    assert_eq!(stack.packs()[0].sub_pack_name(), "high");
+}
+
+#[test]
+fn an_encrypted_offer_keeps_the_servers_copy() {
+    let server = stack(
+        vec![admit(encrypted_archive(), "", ContentKey::new(PACK_KEY))],
+        &[],
+    );
+    let player = stack(
+        vec![admit(zip_files(&[("a.txt", b"player")]), "", None)],
+        &[],
+    );
+    let composed = ValidatedPackStack::compose_session(&player, &server).unwrap();
+    assert_eq!(composed.packs().len(), 2);
+    assert!(!composed.packs()[1].contains("a.txt"));
+}
+
+#[test]
+fn bounded_shared_reads_alias_without_hashing_until_requested() {
+    let pack = admit(zip_files(&[("a.txt", b"shared")]), "", None);
+    let entry = &pack.files["a.txt"].cached;
+    let a = pack.read_shared("a.txt", 6).unwrap().unwrap();
+    let b = pack.clone().read_shared("A.TXT", 6).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(
+        pack.read_shared("a.txt", 5),
+        Err(AdmissionError::FileTooLarge)
+    );
+    assert!(entry.fingerprint.get().is_none());
+    let digest = pack
+        .file_fingerprint_with_limit("a.txt", 6)
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.fingerprint.get(), Some(&Ok(digest)));
 }

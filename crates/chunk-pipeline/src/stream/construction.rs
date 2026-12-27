@@ -96,6 +96,7 @@ impl WorldStream {
                 revisions: RevisionTracker::default(),
                 sections: MeshSections::default(),
                 mesh_jobs: Default::default(),
+                wait_profile: None,
                 admitted_mesh_jobs: Arc::new(AtomicUsize::new(0)),
                 air_removals: AirRemovals::default(),
                 staged_mesh_completions: VecDeque::new(),
@@ -106,7 +107,6 @@ impl WorldStream {
             authority,
             order: client_world::ingestion::OrderedCommitState::new(first_sequence),
             block_cracks: block_cracks::BlockCracks::default(),
-            block_entity_visuals: BlockEntityVisualDiagnostics::default(),
             mesh_inputs: MeshInputs {
                 classifier: BlockClassifier::new(air_network_id),
                 mesh_render_settings: ::meshing::MeshRenderSettings::default(),
@@ -169,6 +169,8 @@ impl WorldStream {
                 retention_due: false,
                 retention_cursor: None,
                 unmarked_neighbours: BTreeSet::new(),
+                edge_meshes: BTreeMap::new(),
+                edge_cursor: None,
                 chunk_radius: None,
                 requested_radius: None,
                 last_retention_center: None,
@@ -204,8 +206,8 @@ impl WorldStream {
 
     fn commit_with(&mut self, sequence: u64, footprint: Footprint) -> Result<(), WorldStreamError> {
         self.order.validate_sequence(sequence)?;
-        let retained_commits = self.authority.retained_commit_count();
-        self.order.admit(sequence, footprint, retained_commits)?;
+        let queued = self.authority.committed_slots();
+        self.order.admit(sequence, footprint, queued)?;
         if let Err(error) = self
             .order
             .insert_ready(sequence, PreparedWorldEvent::CommitOnly)
@@ -256,20 +258,19 @@ impl WorldStream {
             sequence,
             footprint,
             capacity,
-            self.authority.retained_commit_count(),
+            self.authority.committed_slots(),
         )
     }
 
     /// Reserves light credit before later packets may pass a retained payload.
     pub fn reserve_ingress_light(&mut self, sequence: u64) -> bool {
         self.order
-            .reserve_ingress_light(sequence, self.authority.retained_commit_count())
+            .reserve_ingress_light(sequence, self.authority.committed_slots())
     }
 
     /// Reports light headroom including this retained payload's own reserved credit.
     pub fn retained_ingress_light_capacity(&self, sequence: u64) -> usize {
-        self.order
-            .retained_ingress_light_capacity(sequence, self.authority.retained_commit_count())
+        self.order.retained_ingress_light_capacity(sequence)
     }
 
     /// Borrows a retained payload's dependencies without classifying or copying its columns.
@@ -291,22 +292,23 @@ impl WorldStream {
     ) -> Result<(), WorldStreamError> {
         self.order.validate_sequence(sequence)?;
         let footprint = self.ingress_footprint(&event);
+        let queued = self.authority.committed_slots();
+        let deferred = self.defers_preparation(&event, &footprint);
+        if deferred {
+            self.order.admit_deferred(sequence, footprint, queued)?;
+        } else {
+            self.order.admit(sequence, footprint, queued)?;
+        }
         if let WorldEvent::ChangeDimension(change) = &event {
             self.decode.ingress_dimension = change.dimension;
         }
-        // Admit against the state the caller's `can_admit` saw: promotion below may commit
-        // events whose retained deltas take the light credit this event was promised.
-        let retained_commits = self.authority.retained_commit_count();
-        if self.defers_preparation(&event, &footprint) {
-            self.order
-                .admit_deferred(sequence, footprint, retained_commits)?;
+        if deferred {
             self.decode
                 .deferred_ingress
                 .push_back((sequence, event, level_chunk_payload));
             self.promote_deferred_ingress();
             return Ok(());
         }
-        self.order.admit(sequence, footprint, retained_commits)?;
         self.promote_deferred_ingress();
         self.prepare_admitted(sequence, event, level_chunk_payload)
     }
@@ -322,9 +324,6 @@ impl WorldStream {
 
     /// Reports lane headroom using this event's freshly classified or retained footprint.
     pub fn can_admit_with_footprint(&self, event: &WorldEvent, footprint: &Footprint) -> bool {
-        if self.remaining_admission_capacity() > 0 {
-            return true;
-        }
         if footprint.heavy {
             if self.defers_preparation(event, footprint) {
                 self.order.deferred_capacity() > 0
@@ -332,7 +331,8 @@ impl WorldStream {
                 self.order.heavy_capacity() > 0
             }
         } else {
-            self.light_admission_capacity() > 0
+            self.order
+                .can_admit_light(footprint, self.authority.committed_slots())
         }
     }
 
@@ -526,13 +526,12 @@ impl WorldStream {
     /// Headroom for any next event; request-creating terrain defers instead of failing.
     pub fn remaining_admission_capacity(&self) -> usize {
         self.order
-            .remaining_admission_capacity(self.authority.retained_commit_count())
+            .remaining_admission_capacity(self.authority.committed_slots())
     }
 
-    /// Headroom for light events alone, independent of terrain admission.
+    /// Unfinished light ordering slots, independent of consumer queues and terrain.
     pub fn light_admission_capacity(&self) -> usize {
-        self.order
-            .light_capacity(self.authority.retained_commit_count())
+        self.order.light_capacity()
     }
 }
 

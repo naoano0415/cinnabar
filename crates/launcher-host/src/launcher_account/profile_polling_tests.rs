@@ -56,10 +56,12 @@ fn profile_with_stalled_home(fail: bool) -> Option<MenuProfile> {
     let mut account = LauncherAccount::new(dir.clone(), dir.join("artwork"));
     account.refresh_profile();
     let mut profile = None;
-    test_time::wait_until(Duration::from_secs(3), || {
+    let profile = test_time::wait_until(Duration::from_secs(3), || {
         profile = account.profile();
         profile.is_some()
-    });
+    })
+    .then_some(profile)
+    .flatten();
     drop(account);
     done.store(true, Ordering::Relaxed);
     fixture.join().unwrap();
@@ -95,6 +97,7 @@ fn profile_loading_restarts_for_new_account_and_rejects_old_reply() {
         snapshot.set_account(Account {
             state: CoreAuth::SignedIn,
             gamertag: Some("New fixture".into()),
+            xuid: None,
             verification_uri: None,
             user_code: None,
             reason: None,
@@ -115,7 +118,7 @@ fn profile_loading_ends_when_endpoint_is_missing() {
     let dir = std::env::temp_dir().join(format!("profile-missing-{}", std::process::id()));
     let mut account = LauncherAccount::new(dir.clone(), dir.join("artwork"));
     let mut profile = None;
-    test_time::wait_until(Duration::from_secs(2), || {
+    test_time::eventually_within(Duration::from_secs(2), "Profile loading to end", || {
         profile = account.profile();
         profile.is_some()
     });

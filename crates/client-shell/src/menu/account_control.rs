@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::MenuRuntime;
+use super::{MenuCatalog, MenuRuntime};
 use launcher::menu::MenuList;
 #[cfg(test)]
 use launcher::menu::view::{JoinStage, ServerDetails, ServerTrustPrompt};
@@ -20,24 +20,21 @@ pub(super) struct PingTargets {
     addresses: Arc<[String]>,
 }
 
-impl PingTargets {
-    /// The addresses for these lists, collected again only when a list has new storage.
-    fn refresh(
-        &mut self,
-        featured: &MenuList<MenuServerCard>,
-        saved: &MenuList<SavedServer>,
-    ) -> Arc<[String]> {
-        if !self.featured.shares_storage(featured) || !self.saved.shares_storage(saved) {
-            self.addresses = ping_targets(
-                featured
+impl MenuCatalog {
+    /// Updates ping addresses when a server list changes.
+    fn refresh_ping_targets(&mut self) -> Arc<[String]> {
+        let saved_changed = !self.ping_targets.saved.shares_storage(&self.servers);
+        if saved_changed || !self.ping_targets.featured.shares_storage(&self.featured) {
+            self.ping_targets.addresses = ping_targets(
+                self.featured
                     .iter()
                     .map(|server| server.address.as_str())
-                    .chain(saved.iter().map(|server| server.address.as_str())),
+                    .chain(self.servers.iter().map(|server| server.address.as_str())),
             );
-            self.featured = featured.clone();
-            self.saved = saved.clone();
+            self.ping_targets.featured = self.featured.clone();
+            self.ping_targets.saved = self.servers.clone();
         }
-        Arc::clone(&self.addresses)
+        Arc::clone(&self.ping_targets.addresses)
     }
 }
 
@@ -51,6 +48,17 @@ impl MenuRuntime {
         if !trusted {
             self.request_disconnect();
         }
+    }
+
+    /// Whether the shown trust prompt names a server on this machine, which a harness trusts.
+    #[cfg(feature = "developer-control")]
+    pub fn asks_to_trust_local_server(&self) -> bool {
+        self.catalog
+            .feeds
+            .server_trust
+            .as_ref()
+            .and_then(|prompt| prompt.url.split_once("://"))
+            .is_some_and(|(_, authority)| developer_control::is_loopback(authority))
     }
 
     /// Shows a per-session core's trust question while joining and sends it the answer.
@@ -121,6 +129,7 @@ impl MenuRuntime {
             friends.retain(|friend| seen.insert((friend.xuid.clone(), friend.world_name.clone())));
             self.catalog.friends.replace(friends);
         }
+        self.sync_lan_worlds(control);
         if let Some(featured) = control.featured() {
             let selected = self
                 .catalog
@@ -169,17 +178,18 @@ impl MenuRuntime {
             control.report_message(event);
         }
         let targets = if self.nav.visible && !self.is_connecting() {
-            self.catalog
-                .ping_targets
-                .refresh(&self.catalog.featured, &self.catalog.servers)
+            self.catalog.refresh_ping_targets()
         } else {
             Arc::default()
         };
         control.set_ping_targets(targets);
+        control.set_catalogs_shown(self.nav.visible);
         control.set_player_counts_visible(self.experience_counts_visible());
         // A round updates the rows it covered; others keep their last pong.
         if let Some(pings) = control.pings() {
-            self.catalog.feeds.pings.extend(pings);
+            for ping in pings {
+                self.catalog.apply_ping(ping);
+            }
         }
         control.set_joining(self.is_connecting());
         if self.is_connecting() {
@@ -209,6 +219,7 @@ impl MenuRuntime {
                 }
             }
         }
+        self.account.control_xuid = control.account_xuid();
         if std::mem::take(&mut self.account.sign_out_requested) {
             control.sign_out();
             self.finish_sign_out();
@@ -236,6 +247,7 @@ impl MenuRuntime {
         self.account.auth_process = None;
         self.account.auth_attempted = true;
         self.account.control_auth = None;
+        self.account.control_xuid = None;
         self.stop_catalog();
         self.catalog.catalog_started = false;
         self.catalog.realms.replace(Vec::new());
@@ -393,7 +405,7 @@ mod tests {
 
     /// Keeps the ping targets it was last given.
     #[derive(Default)]
-    struct Pinged(Arc<[String]>);
+    struct Pinged(Arc<[String]>, bool);
 
     impl AccountControl for Pinged {
         fn account_status(&mut self) -> Option<AuthState> {
@@ -414,6 +426,25 @@ mod tests {
         fn set_ping_targets(&mut self, targets: Arc<[String]>) {
             self.0 = targets;
         }
+        fn set_catalogs_shown(&mut self, shown: bool) {
+            self.1 = shown;
+        }
+    }
+
+    /// Playing with every menu closed must not keep the realm and friend lists fresh.
+    #[test]
+    fn catalogs_are_shown_only_while_a_menu_is_open() {
+        let mut menu = MenuRuntime::new(true, 2, "Steve".to_owned());
+        let shown = |menu: &mut MenuRuntime| {
+            let mut control = Pinged::default();
+            menu.sync_account_control(&mut control);
+            control.1
+        };
+        assert!(shown(&mut menu));
+        menu.show_world();
+        assert!(!shown(&mut menu));
+        menu.nav.visible = true;
+        assert!(shown(&mut menu));
     }
 
     /// Frames share one target list until a server list changes, and every core is given it, so a
@@ -664,6 +695,25 @@ mod tests {
         fn answer(&self, id: u64, trusted: bool) {
             self.prompt.borrow_mut().take();
             self.answers.borrow_mut().push((id, trusted));
+        }
+    }
+
+    #[cfg(feature = "developer-control")]
+    #[test]
+    fn a_harness_trusts_only_servers_on_this_machine() {
+        let mut menu = MenuRuntime::new(true, 2, "Steve".to_owned());
+        assert!(!menu.asks_to_trust_local_server());
+        for (url, local) in [
+            ("http://127.0.0.1:19132", true),
+            ("http://[::1]", true),
+            ("http://play.example.net:19132", false),
+        ] {
+            menu.catalog.feeds.server_trust = Some(ServerTrustPrompt {
+                id: 1,
+                url: url.into(),
+                from_session_core: true,
+            });
+            assert_eq!(menu.asks_to_trust_local_server(), local, "{url}");
         }
     }
 

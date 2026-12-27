@@ -1,12 +1,48 @@
 //! Resets and anchors the local movement controller.
 
 use super::*;
+use std::sync::{Arc, OnceLock, mpsc};
+
+/// Clones share a worker. Its receiver drains on the last controller's disconnect.
+#[derive(Clone, Debug, Default)]
+pub(super) struct RetiredWorlds(Arc<OnceLock<mpsc::Sender<sim::CollisionSnapshot>>>);
+
+impl RetiredWorlds {
+    /// A failed worker start leaves ownership with the caller for synchronous cleanup.
+    pub(super) fn release(&self, snapshot: sim::CollisionSnapshot) {
+        let sender = self.0.get_or_init(|| {
+            let (sender, receiver) = mpsc::channel();
+            let _ = std::thread::Builder::new()
+                .name("prediction-retire".into())
+                .spawn(move || receiver.into_iter().for_each(drop));
+            sender
+        });
+        let _ = sender.send(snapshot);
+    }
+}
+
+impl RetainedTicks {
+    /// Preserves the deque allocation across anchors and dimension changes.
+    pub(super) fn clear_worlds(&mut self) {
+        for world in self.history.clear() {
+            self.retired.release(world);
+        }
+        self.history.set_capacity(self.history_capacity);
+    }
+}
+
+impl Drop for RetainedTicks {
+    fn drop(&mut self) {
+        self.clear_worlds();
+    }
+}
 
 impl LocalPhysicsController {
     /// Clears session-owned prediction, accepted sync state and pending corrections.
     pub fn deactivate(&mut self) {
         self.prediction_sync.clear();
         self.vehicle.reset();
+        self.held_controls = None;
         self.posture.sync_state.reset();
         self.posture.sync_pending.clear();
         self.state = None;
@@ -41,6 +77,7 @@ impl LocalPhysicsController {
         self.easing.movement_lerp = None;
         self.easing.network_height = None;
         self.easing.eased_rotation = None;
+        self.easing.shown_aim = None;
         self.corrections.deferred_corrections = Default::default();
         self.posture.server_control_flags = None;
         self.posture.live_posture = Default::default();
@@ -50,8 +87,7 @@ impl LocalPhysicsController {
         self.modes.reset();
         self.last_environment = sim::MovementEnvironment::default();
         self.dimension_waiting = false;
-        self.retained.history = PredictionHistory::new(self.retained.history_capacity)
-            .expect("local physics history capacity is non-zero");
+        self.retained.clear_worlds();
     }
 
     /// Replaces prediction state from a server network-position anchor.
@@ -118,13 +154,52 @@ impl LocalPhysicsController {
         self.easing.movement_lerp = None;
         self.easing.network_height = Some(movement_lerp::NetworkHeight::new(network_position[1]));
         self.easing.eased_rotation = None;
+        self.easing.shown_aim = None;
         self.corrections.deferred_corrections = Default::default();
         self.modes.reset();
         self.posture.live_posture = Default::default();
         self.riptide_pending = None;
         self.last_environment = sim::MovementEnvironment::default();
         self.dimension_waiting = false;
-        self.retained.history = PredictionHistory::new(self.retained.history_capacity)
-            .expect("local physics history capacity is non-zero");
+        self.retained.clear_worlds();
     }
+}
+
+#[test]
+fn reset_and_teardown_send_retained_snapshots_to_the_same_receiver() {
+    let mut store = world::ChunkStore::new();
+    store
+        .mark_chunk_loaded(world::ChunkKey::new(0, 0, 0))
+        .unwrap();
+    let mut registry = sim::CollisionRegistry::new();
+    registry.register(0, []).unwrap();
+    let world = sim::PaletteWorld::for_movement(&store, &registry, 0);
+    let mut controller = LocalPhysicsController::default();
+    let mut state = PlayerState::new(Vec3::new(8.0, 8.0, 8.0));
+    controller
+        .retained
+        .history
+        .predict_with_controls(
+            &mut state,
+            MovementInput::default(),
+            &controller.simulator,
+            &world,
+        )
+        .unwrap();
+    let expected = controller
+        .retained
+        .history
+        .world_at(state.tick)
+        .unwrap()
+        .clone();
+    let other = controller.clone();
+    let (sender, receiver) = mpsc::channel();
+    controller.retained.retired.0.set(sender).unwrap();
+    controller.deactivate();
+    assert!(controller.retained.history.is_empty());
+    assert_eq!(receiver.try_recv().unwrap(), expected);
+    drop(other);
+    assert_eq!(receiver.try_recv().unwrap(), expected);
+    drop(controller);
+    assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
 }

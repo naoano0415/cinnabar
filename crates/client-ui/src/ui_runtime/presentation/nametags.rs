@@ -69,6 +69,8 @@ pub struct NametagAnchor {
     pub(super) runtime_id: u64,
     /// Head anchor, before the world-Y multiline lift.
     pub(super) position: Vec3,
+    /// What 32-bit rounding took from `position`, for drawing only.
+    pub(super) position_remainder: Vec3,
     pub(super) lines: Arc<[Arc<str>]>,
     pub(super) depth_tested: bool,
     pub(super) sneaking: bool,
@@ -86,6 +88,13 @@ impl NametagAnchor {
     pub fn set_annotation(&mut self, annotation: Option<Arc<ui::mod_presentation::Spans>>) {
         self.annotation = annotation;
     }
+
+    /// Completes a tag placed for `view` at given feet with what rounding took from them.
+    pub fn set_position_remainder(&mut self, remainder: Vec3, view: NametagView) {
+        self.view_depth += view.camera_forward.dot(remainder - self.position_remainder);
+        self.position_remainder = remainder;
+    }
+
     /// Native actor identity for presentation filters against retained world facts.
     pub const fn runtime_id(&self) -> u64 {
         self.runtime_id
@@ -110,7 +119,7 @@ pub struct NametagTextCache {
 struct CachedNametagText {
     name: Arc<str>,
     score: Option<Arc<str>>,
-    scoreboard_revision: Option<u64>,
+    below_name_revision: Option<u64>,
     lines: Arc<[Arc<str>]>,
     queried: bool,
 }
@@ -170,9 +179,9 @@ impl NametagTextCache {
             Some(ActorMetadataValue::String(score)) if near_score => Some(Arc::clone(score)),
             _ => None,
         };
-        let scoreboard_revision = scoreboards
+        let below_name_revision = scoreboards
             .filter(|_| near_score && score.is_none())
-            .map(ui::ScoreboardStore::revision);
+            .map(ui::ScoreboardStore::below_name_revision);
         let key = (actor.runtime_id, actor.unique_id);
         if let Some(cached) = self.entries.get_mut(&key) {
             let same_score = match (&cached.score, &score) {
@@ -182,7 +191,7 @@ impl NametagTextCache {
             };
             if Arc::ptr_eq(&cached.name, &name)
                 && same_score
-                && cached.scoreboard_revision == scoreboard_revision
+                && cached.below_name_revision == below_name_revision
             {
                 cached.queried = true;
                 return nametag_with_lines(actor, position, view, Arc::clone(&cached.lines));
@@ -195,7 +204,7 @@ impl NametagTextCache {
             CachedNametagText {
                 name,
                 score,
-                scoreboard_revision,
+                below_name_revision,
                 lines: Arc::clone(&lines),
                 queried: true,
             },
@@ -354,6 +363,7 @@ fn nametag_with_lines(
     Some(NametagAnchor {
         runtime_id: actor.runtime_id,
         position,
+        position_remainder: Vec3::ZERO,
         lines,
         sneaking,
         depth_tested: sneaking || actor_flag(actor, ActorFlag::NameplateDepthTested.wire_value()),
@@ -507,6 +517,9 @@ pub fn project_nametags(
         ) else {
             continue;
         };
+        let alpha = partial_tick.clamp(0.0, 1.0);
+        let remainder = actor.interpolated_position_remainder(alpha).into();
+        anchor.set_position_remainder(remainder, view);
         if !admit(&mut anchor) {
             continue;
         }
@@ -641,6 +654,7 @@ pub fn build_nametag_scene<'p>(
         // that extend above the published actor bounds. Sneaking names still test depth.
         let common = NametagRecord {
             anchor: anchor.position.to_array(),
+            anchor_remainder: anchor.position_remainder.to_array(),
             runtime_id: anchor.runtime_id,
             line_lift: EXTRA_LINE_LIFT
                 * (placed.len() + usize::from(separate)).saturating_sub(1) as f32,
@@ -801,7 +815,7 @@ mod selection_work_tests {
                 CachedNametagText {
                     name: Arc::from("cached"),
                     score: None,
-                    scoreboard_revision: None,
+                    below_name_revision: None,
                     lines: Arc::clone(&lines),
                     queried: true,
                 },

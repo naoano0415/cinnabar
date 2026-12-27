@@ -22,7 +22,7 @@ pub use shield::SpecialCraft;
 mod placement;
 pub(super) use placement::{OutputPlanner, action_amounts};
 mod recipe_fill;
-pub(crate) use recipe_fill::RecipePlacement;
+pub(super) use recipe_fill::RecipeBookState;
 
 /// Which crafting grid the open screen offers.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -50,6 +50,13 @@ impl CraftingGrid {
         };
         let count = self.width().pow(2);
         first..first + count
+    }
+
+    /// The row-major index of UI inventory `slot` in whichever grid holds it.
+    pub(super) fn cell_index(slot: u8) -> Option<usize> {
+        [Self::Personal, Self::Workbench]
+            .into_iter()
+            .find_map(|grid| grid.slots().position(|cell| cell == slot))
     }
 }
 
@@ -246,6 +253,7 @@ impl PlayerInventoryLedger {
             }
         }
         let first = first.ok_or(InventoryGestureError::InvalidRequest)?;
+        planned.record_book_result(Some(recipe));
         *self = planned;
         Ok(first)
     }
@@ -272,6 +280,19 @@ impl PlayerInventoryLedger {
             }
         }
         Ok(fitting)
+    }
+
+    /// The id a created stack carries: the next request's, or none under client authority,
+    /// where no request names it.
+    pub(super) fn created_stack_id(&self) -> Result<i32, InventoryGestureError> {
+        let request_id = self.peek_request_id()?;
+        Ok(
+            if self.authority == Some(protocol::InventoryAuthority::Client) {
+                protocol::NetworkItemStack::empty().stack_network_id
+            } else {
+                request_id
+            },
+        )
     }
 
     /// Plans a complete craft without reserving an ID or changing predicted cells.
@@ -329,8 +350,7 @@ impl PlayerInventoryLedger {
             .ok()
             .filter(|total| *total <= capacity)
             .ok_or(InventoryGestureError::InvalidRequest)?;
-        let request_id = self.peek_request_id()?;
-        let created = created_stack(&output, u16::from(total), request_id);
+        let created = created_stack(&output, u16::from(total), self.created_stack_id()?);
         self.finish_craft_submission(
             output::CraftSubmissionPlan {
                 id: recipe.network_id(),
@@ -404,9 +424,10 @@ impl PlayerInventoryLedger {
             return Err(InventoryGestureError::InvalidRequest);
         }
         let request_id = self.peek_request_id()?;
+        let created_id = self.created_stack_id()?;
         let mut stack = item.stack.clone();
         stack.count = u16::from(amount);
-        stack.stack_network_id = request_id;
+        stack.stack_network_id = created_id;
         let source = helpers::request_slot(Cell::CreatedOutput, request_id, None)?;
         let transfer = match destination {
             CreativeDestination::Cursor => StackRequestAction::Take {
@@ -441,7 +462,7 @@ impl PlayerInventoryLedger {
                 DeltaGroup::Set {
                     cell: Cell::CreatedOutput,
                     held: Held {
-                        source_stack_id: Some(stack.stack_network_id),
+                        source_stack_id: Some(created_id),
                         source_origin: None,
                         stack,
                         overlay: None,
@@ -453,14 +474,14 @@ impl PlayerInventoryLedger {
                         source: Cell::CreatedOutput,
                         destination: target,
                         amount: u16::from(amount),
-                        source_id: request_id,
+                        source_id: created_id,
                         destination_id: None,
                         capacity: None,
                     },
                     None => DeltaGroup::Shrink {
                         source: Cell::CreatedOutput,
                         amount: u16::from(amount),
-                        source_id: request_id,
+                        source_id: created_id,
                     },
                 },
             ],

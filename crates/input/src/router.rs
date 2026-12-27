@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::button_events::{button_edges, discard_button_edges};
 use crate::identity::{InputAuthorityGeneration, InputSequence};
 
@@ -16,8 +18,8 @@ use crate::{
     MAX_TOUCH_CONTACTS, MovementButtons, PhysicalControl, ReleaseReason, TouchControlLayout,
     axes::{
         axis_is_positive, clamp_vector, directional_axis, merged_touch_movement, mouse_axis_value,
-        radial_deadzone, scale_look_axis, synthesize_directions, touch_control_strength,
-        touch_dpad_direction,
+        radial_deadzone, scale_look_axis, steering_touch, synthesize_directions,
+        touch_control_strength, touch_dpad_direction,
     },
 };
 
@@ -57,6 +59,8 @@ pub struct SemanticInputRouter {
     preferred_input_mode: Option<InputMode>,
     input_activity_sequence: u64,
     touch_layout: TouchControlLayout,
+    /// Contact id of the finger steering the player.
+    steering_touch: Option<u64>,
     activity_watermark: u64,
     previous_frame: DeviceFrame,
     quarantined_controls: Vec<QuarantinedControl>,
@@ -84,6 +88,7 @@ impl Default for SemanticInputRouter {
             preferred_input_mode: None,
             input_activity_sequence: 0,
             touch_layout: TouchControlLayout::default(),
+            steering_touch: None,
             activity_watermark: 0,
             previous_frame: DeviceFrame::default(),
             quarantined_controls: Vec::new(),
@@ -270,13 +275,12 @@ impl SemanticInputRouter {
             &self.settings,
         );
         let (input_mode, activity_sequence) = self.selected_input_mode(&filtered);
-        let mut sample = if self.pending_release_barrier {
-            Sample::default()
-        } else {
-            self.sample(&filtered, input_mode)
-        };
-        let ordered = self.finalize_desktop_events(&frame, input_mode, &mut sample);
-        let admitted_desktop = self.finalize_desktop_admission(&frame, input_mode, &mut sample);
+        let (sample, ordered, admitted_desktop) =
+            self.finalize_sample(&frame, &filtered, input_mode);
+        self.steering_touch = (input_mode == InputMode::Touch
+            && self.context == InputContext::Gameplay)
+            .then(|| steering_touch(&filtered, self.steering_touch))
+            .flatten();
         let mut phases = [ActionPhase::default(); Action::COUNT];
         let mut release_reasons = [None; Action::COUNT];
 
@@ -327,7 +331,7 @@ impl SemanticInputRouter {
                 .any(|controller| controller.device_id == *device_id)
                 && !quarantined_state.is_neutral()
         });
-        if !frame.window_focus_lost {
+        if !frame.window_focus_lost && !self.quarantined_controls.is_empty() {
             let mut active_controls = Vec::new();
             quarantine_active_controls(&frame, &mut active_controls, &self.settings);
             self.quarantined_controls
@@ -347,6 +351,7 @@ impl SemanticInputRouter {
             raw_movement: sample.raw,
             analogue_movement: sample.analogue,
             movement_buttons: sample.movement_buttons,
+            touch_steering: self.steering_touch.is_some(),
             look_delta: sample.look_delta,
             input_mode: self.input_mode,
             phases,
@@ -386,7 +391,38 @@ impl SemanticInputRouter {
         }
     }
 
+    /// Test physical input before movement overrides can replace the player's axes or buttons.
+    fn non_touch_devices_idle(&self, frame: &DeviceFrame) -> bool {
+        frame.keyboard_mouse.as_ref().is_none_or(|keyboard| {
+            keyboard.keys.is_empty()
+                && keyboard.mouse_buttons.is_empty()
+                && keyboard.mouse_motion == [0.0; 2]
+                && keyboard.key_edges == Default::default()
+                && keyboard.mouse_edges == Default::default()
+        }) && frame
+            .desktop_events
+            .as_ref()
+            .is_none_or(|events| events.events().is_empty() && !events.overflowed())
+            && evaluate_controller_state(frame.controllers.iter(), &self.settings).is_neutral()
+    }
+
     fn selected_input_mode(&self, frame: &DeviceFrame) -> (InputMode, u64) {
+        // Held controls on another device still participate in release and reconnect tracking.
+        if let Some(mode) = frame.detected_mode {
+            return (
+                mode,
+                self.input_activity_sequence.max(frame_activity_max(frame)),
+            );
+        }
+        // Touch has no idle sample. A connected but neutral device must not take over
+        // when the last finger lifts, even across a UI focus change.
+        if self.input_mode == InputMode::Touch
+            && self.preferred_input_mode != Some(InputMode::KeyboardMouse)
+            && frame.touches.is_empty()
+            && self.non_touch_devices_idle(frame)
+        {
+            return (InputMode::Touch, self.input_activity_sequence);
+        }
         let keyboard = frame
             .keyboard_mouse
             .as_ref()
@@ -541,11 +577,17 @@ impl SemanticInputRouter {
         input_mode: InputMode,
         previous: &DeviceFrame,
     ) -> Sample {
-        let controller_axes =
-            evaluate_controller_state(frame.controllers.iter(), &self.settings).axes;
-        let touch_movement = merged_touch_movement(frame);
-        let previous_controller_axes =
-            evaluate_controller_state(previous.controllers.iter(), &self.settings).axes;
+        #[cfg(test)]
+        BINDING_PASSES.set(BINDING_PASSES.get() + 1);
+        let axes = |frame: &DeviceFrame| {
+            if input_mode == InputMode::GamePad {
+                evaluate_controller_state(frame.controllers.iter(), &self.settings).axes
+            } else {
+                [0.0; CONTROLLER_AXES]
+            }
+        };
+        let controller_axes = axes(frame);
+        let previous_controller_axes = axes(previous);
         let mut strengths = [0.0_f32; Action::COUNT];
         let mut axis_strengths = [0.0_f32; Action::COUNT];
         let mut pressed = [false; Action::COUNT];
@@ -609,6 +651,7 @@ impl SemanticInputRouter {
             InputMode::Touch => movement,
         };
         if input_mode == InputMode::Touch && self.context == InputContext::Gameplay {
+            let touch_movement = merged_touch_movement(frame);
             movement = touch_movement;
             // The D-pad is a digital control, so its direction is not an analogue vector.
             if let Some(direction) = touch_dpad_direction(frame) {
@@ -702,6 +745,11 @@ impl SemanticInputRouter {
 struct ControllerActivityBaseline {
     device_id: u32,
     activity_sequence: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static BINDING_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy)]

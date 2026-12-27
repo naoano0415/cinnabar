@@ -44,10 +44,7 @@ fn fuel_recovery_discards_package_text_queued_for_the_old_guest() {
         ModGrants::default(),
     )
     .unwrap();
-    host.instance
-        .store
-        .data_mut()
-        .declared
+    Arc::make_mut(&mut host.instance.store.data_mut().declared)
         .actions
         .insert("edit".into());
     host.frame(false).unwrap_err();
@@ -127,10 +124,7 @@ fn fuel_recovery_keeps_screen_revision_epochs_and_discards_failed_screen_writes(
             ..Default::default()
         },
     );
-    instance
-        .store
-        .data_mut()
-        .declared
+    Arc::make_mut(&mut instance.store.data_mut().declared)
         .actions
         .insert("edit".into());
     instance
@@ -145,7 +139,7 @@ fn fuel_recovery_keeps_screen_revision_epochs_and_discards_failed_screen_writes(
         .focus_text("edit".into())
         .unwrap()
         .unwrap();
-    commit(&mut instance.store);
+    commit(instance.store.guest_mut());
     let applied = instance.screens().data.revision;
     instance
         .run(FRAME_FUEL, commit, |_, store| {
@@ -170,7 +164,7 @@ fn fuel_recovery_keeps_screen_revision_epochs_and_discards_failed_screen_writes(
         .focus_text("edit".into())
         .unwrap()
         .unwrap();
-    commit(&mut instance.store);
+    commit(instance.store.guest_mut());
     assert!(instance.screens().data.texts["edit"].0 > applied);
     assert!(instance.screens().focus.as_ref().unwrap().0 > applied);
 }
@@ -227,7 +221,7 @@ fn fuel_recovery_cancels_old_taps_and_keeps_trusted_drawing_observations() {
     render.masks.publish_targets(&[(target, 36)]);
     let old_target = render.masks.entity(target.runtime_id).unwrap();
     let old_mask = render.masks.create(MaskDepth::Test).unwrap();
-    commit(&mut instance.store);
+    commit(instance.store.guest_mut());
     let owner = instance.touch_owner();
     instance.store.data_mut().controls.frame.keys_pressed = vec!["KeyQ".into()];
     instance.store.data_mut().controls.frame.keys_held = vec!["KeyQ".into()];
@@ -289,7 +283,7 @@ fn fuel_recovery_keeps_presentation_and_discards_failed_parameter_writes() {
         }])
         .unwrap()
         .unwrap();
-    commit(&mut instance.store);
+    commit(instance.store.guest_mut());
     let (published, revision) = instance.store.data().presentation.output();
     let published = published.clone();
     instance
@@ -309,6 +303,33 @@ fn fuel_recovery_keeps_presentation_and_discards_failed_parameter_writes() {
     );
 }
 
+/// `init` reads no invisible effects before the first frame, in a replacement guest too, and the
+/// recovered guest's frames read the list its host supplied.
+#[test]
+fn fuel_recovery_hides_the_invisible_effects_only_from_init() {
+    use cinnabar::extension::facts::Host as _;
+    let source = include_str!("../tests/invisible_effects.wat")
+        .replace("$FACTS", &crate::tests::interface("facts"));
+    let (engine, _ticker) = crate::execution::engine().unwrap();
+    let mut instance = Instance::new(
+        &engine,
+        source.as_bytes(),
+        ModGrants {
+            player_state: true,
+            ..Default::default()
+        },
+        String::new(),
+        Declared::default(),
+        None,
+    )
+    .unwrap();
+    instance.set_invisible_effects(&[16]);
+    instance.frame(CallbackOutcome::Executed).unwrap_err();
+    assert!(instance.recover_frame_fuel().unwrap());
+    let state = instance.store.data_mut();
+    assert_eq!(state.read_invisible_effects().unwrap().unwrap(), [16]);
+}
+
 #[test]
 fn fuel_recovery_seeds_the_initial_panel_before_sparse_init() {
     use cinnabar::extension::panel::Host as _;
@@ -319,7 +340,7 @@ fn fuel_recovery_seeds_the_initial_panel_before_sparse_init() {
         "control_schemas":{"other":[{"kind":"toggle","id":"other","label":"Other","value":false}]}
     }))
     .unwrap();
-    bundle.validate().unwrap();
+    let bundle = bundle.validated().unwrap();
     let patch = r#"{"controls":[{"id":"initial","value":true}]}"#;
     let mut instance = Instance::new(
         &engine,
@@ -340,7 +361,7 @@ fn fuel_recovery_seeds_the_initial_panel_before_sparse_init() {
         .update_content(r#"{"surface":"other"}"#.into())
         .unwrap()
         .unwrap();
-    commit(&mut instance.store);
+    commit(instance.store.guest_mut());
     assert_eq!(instance.panel().unwrap().controls[0].id(), "other");
     instance.store.data_mut().pressed = true;
     instance.frame(CallbackOutcome::Executed).unwrap_err();

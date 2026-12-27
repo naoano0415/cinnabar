@@ -9,6 +9,11 @@ use {super::*, simulation_clock::TICK_DURATION as ACTOR_TICK_DURATION};
 type PoseValue = fn(&SpearPose) -> f32;
 const MODEL_SCALE: f32 = 40.0;
 
+/// Names of the pose variables, whether completed here or authored by the owner's script.
+pub(super) fn names() -> impl Iterator<Item = &'static str> {
+    VARIABLES.iter().map(|&(name, _)| name)
+}
+
 /// Resolved slots keep the formulas independent from a carrier's symbol ordering.
 #[derive(Debug, Default)]
 pub(super) struct Slots(Vec<(usize, PoseValue)>);
@@ -131,16 +136,9 @@ impl Slots {
         context: &ActorTickContext,
         input: &ActorTickInput,
         attack_time: f32,
+        frame_alpha: f32,
     ) {
-        let base_arm_x = if query::actor_flag(actor, ActorFlag::Swimming.wire_value())
-            || query::actor_flag(actor, ActorFlag::Gliding.wire_value())
-        {
-            -115.0 - input.pitch
-        } else if query::actor_flag(actor, ActorFlag::Crawling.wire_value()) {
-            -115.0
-        } else {
-            -30.0
-        };
+        let base_arm_x = Posture::of(actor).arm_rotation(input.pitch);
         let mut pose = SpearPose {
             base_arm_x,
             ..Default::default()
@@ -148,7 +146,7 @@ impl Slots {
         if context.main_hand_is_spear {
             pose.equipped = 1.0;
             let elapsed = if input.item_use_ticks > 0 {
-                input.item_use_ticks.saturating_sub(1) as f32 + context.frame_alpha
+                input.item_use_ticks.saturating_sub(1) as f32 + frame_alpha
             } else {
                 0.0
             };
@@ -162,6 +160,38 @@ impl Slots {
         }
         for &(slot, value) in &self.0 {
             variables.set(Some(slot), value(&pose));
+        }
+    }
+}
+
+/// Live posture is independent of the pitch at either tick endpoint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Posture {
+    Swimming,
+    Crawling,
+    Standing,
+}
+
+impl Posture {
+    /// Swimming and gliding use the same pitch-dependent pose.
+    pub(super) fn of(actor: &dyn AnimatedActor) -> Self {
+        if query::actor_flag(actor, ActorFlag::Swimming.wire_value())
+            || query::actor_flag(actor, ActorFlag::Gliding.wire_value())
+        {
+            Self::Swimming
+        } else if query::actor_flag(actor, ActorFlag::Crawling.wire_value()) {
+            Self::Crawling
+        } else {
+            Self::Standing
+        }
+    }
+
+    /// Base rotation before item timing contributes its offsets.
+    fn arm_rotation(self, pitch: f32) -> f32 {
+        match self {
+            Self::Swimming => -115.0 - pitch,
+            Self::Crawling => -115.0,
+            Self::Standing => -30.0,
         }
     }
 }

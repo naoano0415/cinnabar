@@ -9,6 +9,10 @@ const (
 	MaxControlFrameLen = 65536
 	// MaxPingTargets: Most server addresses admitted in one ping request.
 	MaxPingTargets = 64
+	// MaxServerAvatarURLBytes: Largest resolved server avatar URL in bytes.
+	MaxServerAvatarURLBytes = 2048
+	// PingResponseMaxFrameLen: Response budget for a full ping batch with JSON-escaped avatar URLs.
+	PingResponseMaxFrameLen = 1048576
 	// SessionKindConnect: Client session setup carrying JSON login data.
 	SessionKindConnect = 1
 	// SessionKindBatch: A batch of length-prefixed packets in either direction.
@@ -28,7 +32,7 @@ const (
 	// HostedWorldMaxPlayers: Vanilla's player limit for a hosted local world, the host included.
 	HostedWorldMaxPlayers = 8
 	// RelayVersion: Browser relay protocol version.
-	RelayVersion = 2
+	RelayVersion = 3
 	// RelayControlBytes: Largest relay Hello or control JSON payload in bytes.
 	RelayControlBytes = 4096
 	// RelayPlayMessageBytes: Largest WebSocket play message in bytes.
@@ -95,16 +99,16 @@ const (
 	RealmCodePrefix = "realm/"
 	// FriendTargetPrefix: Prefix for a friend world target.
 	FriendTargetPrefix = "friend_xuid/"
+	// LANTargetPrefix: Prefix for a LAN world target, followed by its NetherNet network ID.
+	LANTargetPrefix = "lan/"
 	// GatheringTargetPrefix: Prefix for an experience target.
 	GatheringTargetPrefix = "gathering/"
 	// NetherNetTargetPrefix: Prefix for a NetherNet signaling target.
 	NetherNetTargetPrefix = "nethernet/"
 	// NetherNetSignalingJSONRPC: NetherNet JSON-RPC signaling selector.
 	NetherNetSignalingJSONRPC = "jsonrpc"
-	// NetherNetSignalingHTTP: NetherNet HTTP signaling selector for a host:port, probed for its endpoint without falling back to RakNet.
+	// NetherNetSignalingHTTP: NetherNet HTTP signaling selector for a host:port, probed for its endpoint.
 	NetherNetSignalingHTTP = "http"
-	// RakNetTargetPrefix: Prefix for a host:port joined over RakNet without probing it for NetherNet.
-	RakNetTargetPrefix = "raknet/"
 	// JSONRPCVersion: Version of the control JSON-RPC envelope.
 	JSONRPCVersion = "2.0"
 	// ControlSchemaVersion: Schema version of control results.
@@ -151,6 +155,8 @@ const (
 	MethodLocalWorld = "local_world.v1"
 	// MethodWorldInvite: Control method for world invite.
 	MethodWorldInvite = "world_invite.v1"
+	// MethodLANWorlds: Control method for LAN worlds.
+	MethodLANWorlds = "lan_worlds.v1"
 	// RPCParseError: Control error code for parse error.
 	RPCParseError = -32700
 	// RPCInvalidRequest: Control error code for invalid request.
@@ -263,6 +269,8 @@ const (
 	DisconnectKeyDeviceClock = "cinnabar.disconnect.deviceClock"
 	// DisconnectKeyLocalWorldOffline: Core disconnect message: The local Bedrock Dedicated Server world cannot be reached without a network connection.
 	DisconnectKeyLocalWorldOffline = "cinnabar.disconnect.localWorldOffline"
+	// DisconnectKeyLoginUnanswered: Core disconnect message: The server accepted the connection but stopped answering before the login finished.
+	DisconnectKeyLoginUnanswered = "cinnabar.disconnect.loginUnanswered"
 	// RelayRefusalResume: A safe relay refusal code; unrecognized codes use the generic refusal. ResumeRefused.
 	RelayRefusalResume = "resume_refused"
 	// RelayRefusalAdmission: A safe relay refusal code; unrecognized codes use the generic refusal. AdmissionRefused.
@@ -279,6 +287,8 @@ const (
 	GameModeAdventure = "adventure"
 	// BackendBds: Local-world host identity, including the marker retained for older saved worlds. Bds.
 	BackendBds = "bds"
+	// BackendUnastar: Local-world host identity, including the marker retained for older saved worlds. Unastar.
+	BackendUnastar = "unastar"
 	// BackendLegacyDragonfly: Local-world host identity, including the marker retained for older saved worlds. LegacyDragonfly.
 	BackendLegacyDragonfly = "dragonfly"
 	// WorldStateIdle: Lifecycle of the open local world. Idle.
@@ -291,8 +301,6 @@ const (
 	WorldStateStopping = "stopping"
 	// WorldStateFailed: Lifecycle of the open local world. Failed.
 	WorldStateFailed = "failed"
-	// TransportRakNet: How the core dials the open world's server. RakNet.
-	TransportRakNet = "raknet"
 	// TransportNetherNet: How the core dials the open world's server. NetherNet.
 	TransportNetherNet = "nethernet"
 	// TransportNetherNetLan: How the core dials the open world's server. NetherNetLan.
@@ -339,14 +347,16 @@ const (
 	PackApplicationUnavailable = "unavailable"
 	// PackApplicationApplied: Whether the client has applied the newest attempt's handed-off packs. Applied.
 	PackApplicationApplied = "applied"
-	// TargetRakNet: Where the next client connection goes. RakNet.
-	TargetRakNet = "raknet"
+	// TargetServer: Where the next client connection goes. Server.
+	TargetServer = "server"
 	// TargetRealm: Where the next client connection goes. Realm.
 	TargetRealm = "realm"
 	// TargetFriend: Where the next client connection goes. Friend.
 	TargetFriend = "friend"
 	// TargetGathering: Where the next client connection goes. Gathering.
 	TargetGathering = "gathering"
+	// TargetLAN: Where the next client connection goes. Lan.
+	TargetLAN = "lan"
 	// AuthOffline: Sign-in state of the core. Offline.
 	AuthOffline = "offline"
 	// AuthSignedOut: Sign-in state of the core. SignedOut.
@@ -465,6 +475,26 @@ type CinnabarModLibrary struct {
 	Mods []CinnabarModEntry `json:"mods"`
 }
 
+// LANWorld: One world found on the local network, as the Worlds tab lists it.
+type LANWorld struct {
+	// Address: Menu address that joins it, `lan/<network id>`.
+	Address string `json:"address"`
+	// LevelName: World name.
+	LevelName string `json:"level_name"`
+	// ServerName: Host's name, usually its player name.
+	ServerName string `json:"server_name"`
+	// GameMode: Advertised game mode, such as Survival.
+	GameMode string `json:"game_mode"`
+	// Hardcore: Whether the world is hardcore.
+	Hardcore bool `json:"hardcore"`
+	// Players: Players in the world.
+	Players uint32 `json:"players"`
+	// MaxPlayers: Player limit.
+	MaxPlayers uint32 `json:"max_players"`
+	// Version: Game version the host advertises.
+	Version string `json:"version"`
+}
+
 // InboxCategories: Inbox category names in display order.
 var InboxCategories = [...]string{"News", "Realms", "Invites", "Feedback"}
 
@@ -472,4 +502,4 @@ var InboxCategories = [...]string{"News", "Realms", "Invites", "Feedback"}
 var MessageEventTypes = [...]string{"Impression", "DeleteAllRead", "ReadAll", "Delete", "Click", "Dismiss", "ControlImpression"}
 
 // CoreDisconnectKeys: Every lang key the core sends as a whole disconnect message.
-var CoreDisconnectKeys = [...]string{"disconnectionScreen.cantConnect", "disconnectionScreen.cantConnectToRealm", "disconnectionScreen.resourcePack", "disconnectionScreen.outdatedClient", "disconnectionScreen.outdatedServer", "disconnectionScreen.invalidSkin", "disconnectionScreen.invalidName", "cinnabar.disconnect.deviceClock", "cinnabar.disconnect.localWorldOffline"}
+var CoreDisconnectKeys = [...]string{"disconnectionScreen.cantConnect", "disconnectionScreen.cantConnectToRealm", "disconnectionScreen.resourcePack", "disconnectionScreen.outdatedClient", "disconnectionScreen.outdatedServer", "disconnectionScreen.invalidSkin", "disconnectionScreen.invalidName", "cinnabar.disconnect.deviceClock", "cinnabar.disconnect.localWorldOffline", "cinnabar.disconnect.loginUnanswered"}

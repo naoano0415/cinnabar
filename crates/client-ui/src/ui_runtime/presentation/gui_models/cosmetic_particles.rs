@@ -77,6 +77,21 @@ impl UiPresentationRuntime {
                     .each_ref()
                     .map(Option::is_some),
             );
+            let pair = if live_actor {
+                live.pair
+            } else {
+                self.preview.menu_preview_model.companion_bounds()
+            };
+            let project = |item, mut transform: ActorEmitterTransform, mut part| {
+                if let Some(bounds) = pair
+                    && hats::rig(item).companion().is_some()
+                    && let Some(offset) = bounds.companion_offset(self.preview.player_preview_view)
+                {
+                    transform.position = (glam::Vec3::from(transform.position) + offset).into();
+                    part = render_model::STANDARD_BIPED_BONES.len() as u32;
+                }
+                project_emitter(&rig, transform, part)
+            };
             if live_actor {
                 let turn = (self.preview.player_preview_view != player_preview::PreviewView::Hud)
                     .then(|| {
@@ -92,8 +107,8 @@ impl UiPresentationRuntime {
                     };
                     previews.placements.push((
                         (item, index),
-                        project_emitter(
-                            &rig,
+                        project(
+                            item,
                             transform,
                             render_model::STANDARD_BIPED_BONES.len() as u32,
                         ),
@@ -110,7 +125,7 @@ impl UiPresentationRuntime {
                         if let Some(transform) = model.preview_emitter_transform(index, motion) {
                             previews
                                 .placements
-                                .push(((item, index), project_emitter(&rig, transform, part)));
+                                .push(((item, index), project(item, transform, part)));
                         }
                     }
                 }
@@ -163,7 +178,7 @@ impl PreviewParticles {
         });
         for &(key @ (item, index), transform) in &self.placements {
             if let Some(&id) = self.live.get(&key) {
-                system.set_transform(id, transform.position, transform.basis);
+                system.set_transform(id, transform.position, [0.0; 3], transform.basis);
                 continue;
             }
             let emitter = &hats::rig(item).emitters()[index];
@@ -305,7 +320,7 @@ fn particle_mesh(draw: &particles::DrawLists, page: u16, side: u32) -> Option<Ar
                             },
                     )
                     .expect("UI particle styles fit vertex flags"),
-                    alpha_test: instance.axis_x[3] > 0.5,
+                    alpha_test: instance.is_alpha_tested(),
                 });
             }
         }

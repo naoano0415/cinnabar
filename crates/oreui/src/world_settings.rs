@@ -15,8 +15,8 @@ use super::widgets::{
     Variant, button, header, panel, row, screen_overlay, segmented, text_field_on_panel,
 };
 use launcher::local_worlds::{
-    Screen, Tab, WorldsView, difficulty_description, difficulty_label, game_mode_description,
-    game_mode_label, world_type_label,
+    Screen, Tab, WorldsView, backend_label, difficulty_description, difficulty_label,
+    form::CREATE_BACKENDS, game_mode_description, game_mode_label, world_type_label,
 };
 use launcher::menu::{LocalWorldAction as A, MenuAction, MenuField, MenuView};
 use ui_engine::engine::screen::PaintError;
@@ -40,7 +40,7 @@ fn local(action: A) -> MenuAction {
 pub(super) fn route(screen: Screen, view: &WorldsView) -> Option<Screen> {
     match screen {
         Screen::Create | Screen::Edit | Screen::Templates => Some(screen),
-        Screen::ConfirmDelete => Some(Screen::Edit),
+        Screen::ConfirmDelete | Screen::ExportSucceeded => Some(Screen::Edit),
         Screen::BackendPrompt
             if view
                 .prompt
@@ -127,6 +127,9 @@ pub(super) fn draw(
         Tab::Advanced if !editing => advanced::draw(canvas, view, &view.local, area)?,
         Tab::Advanced if view.local.options_available() => {
             advanced::edit(canvas, view, &view.local, area)?
+        }
+        tab if tab.pack_kind().is_some() => {
+            options::draw_packs(canvas, view, &view.local, area, tab, editing)?
         }
         tab if tab.supported() => options::draw(canvas, view, &view.local, area, area[1], editing)?,
         _ => sections::row(canvas, area, area[1], |canvas, inner| {
@@ -302,6 +305,24 @@ fn create_general(
         name_field(canvas, view, &form.name, inner, inner[1])
     })?;
     let y = sections::row(canvas, area, y, |canvas, inner| {
+        let y = label(canvas, "Server", inner, inner[1])?;
+        let choices = CREATE_BACKENDS.map(|backend| {
+            (
+                backend_label(backend),
+                local(A::Backend(backend)),
+                backend == form.backend,
+            )
+        });
+        let height = choice_height(canvas, inner, &choices)?;
+        segmented(canvas, view, [inner[0], y, inner[2], y + height], &choices)?;
+        caption(
+            canvas,
+            "Rust BDS downloads automatically if needed and saves worlds separately from BDS.",
+            inner,
+            y + height + space(canvas, 2),
+        )
+    })?;
+    let y = sections::row(canvas, area, y, |canvas, inner| {
         game_modes(
             canvas,
             view,
@@ -369,6 +390,19 @@ fn edit_general(
             Variant::Destructive,
             "Delete world",
             Some(local(A::Delete)),
+        )?;
+        button(
+            canvas,
+            view,
+            [
+                area[0] + half + space(canvas, 2),
+                y,
+                area[2],
+                y + canvas.r(CONTROL),
+            ],
+            Variant::Secondary,
+            "Export world",
+            local_view.export_available().then_some(local(A::Export)),
         )?;
         if let Some(world) = &local_view.edited {
             let details = format!(

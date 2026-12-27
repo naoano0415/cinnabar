@@ -30,6 +30,14 @@ pub(super) struct GpuArtworkPage {
 }
 
 impl GpuArtworkPage {
+    /// A pending replacement can still draw old pixels, and a reduced upload has different charts.
+    pub(super) fn matches_original(&self, page: &render_model::ActorTexturePage) -> bool {
+        !self.multitexture
+            && self.source.shares_pixels_with(page)
+            && self._texture.width() == u32::from(page.width)
+            && self._texture.height() == u32::from(page.height)
+    }
+
     /// The page's array texture, for single-layer raw views; `None` until it is recreated to
     /// allow them.
     pub fn raw_texture(&self) -> Option<&Texture> {
@@ -115,7 +123,7 @@ impl GpuGlint {
 pub(super) struct GpuArtwork {
     identity: Option<([u8; 32], [u8; 32])>,
     pub pages: Vec<Option<GpuArtworkPage>>,
-    /// Replacements still writing rows; the slot's previous page draws until one completes.
+    /// Replacements still writing rows. Only compatible previous pages can keep drawing.
     pending: Vec<Option<PendingPage>>,
     prewarm_cursor: usize,
     pub glint: GpuGlint,
@@ -124,7 +132,7 @@ pub(super) struct GpuArtwork {
     /// The player-skin counterpart of a page's bindings, which share both glints.
     pub player_bind_group: Option<BindGroup>,
     source_hasher: RandomState,
-    /// Device limits reject the publication until its identity changes.
+    /// Blocks all generic draws until an allocation retry or a new publication.
     rejected: bool,
     /// A demanded page that could not allocate retries after a bounded backoff.
     allocation: gpu_allocation::UploadRetry,
@@ -245,10 +253,12 @@ impl GpuArtwork {
             self.pending.resize_with(pages.pages.len(), || None);
             self.prewarm_cursor = 0;
             for (index, page) in pages.pages.iter().enumerate() {
-                if self.pages[index]
-                    .as_ref()
-                    .is_some_and(|gpu| !gpu.source.contains_layers(page.layers))
-                {
+                if self.pages[index].as_mut().is_some_and(|gpu| {
+                    !gpu.source.contains_layers(page.layers)
+                        || (!gpu.source.shares_pixels_with(page)
+                            && pages.requires_current_pixels(index)
+                            && !gpu.source.adopt_pixels(page))
+                }) {
                     self.pages[index] = None;
                     self.released = true;
                 }
@@ -271,16 +281,16 @@ impl GpuArtwork {
                 }
             }
         }
-        if self.rejected {
-            return false;
-        }
         if self.allocation.failed() {
             if !self.allocation.take_ready() {
-                return false;
+                return !self.rejected;
             }
+            self.rejected = false;
             self.pages.resize_with(pages.pages.len(), || None);
             self.pending.resize_with(pages.pages.len(), || None);
             self.prewarm_cursor = 0;
+        } else if self.rejected {
+            return false;
         }
         let demanded: Vec<_> = demanded
             .filter_map(|id| usize::from(id).checked_sub(1))
@@ -332,7 +342,10 @@ impl GpuArtwork {
                     (self.released && !self.allocation.failed()).then_some(queue),
                 );
                 self.released = false;
-                return false;
+                // Reassigned slots already lost their stale bindings. Other pages can still draw.
+                self.rejected =
+                    !pages.requires_current_pixels(index) || self.pages.iter().all(Option::is_none);
+                return !self.rejected;
             }
         }
         if demanded
@@ -475,6 +488,7 @@ fn upload_page(
             dimension: TextureDimension::D2,
             format: TextureFormat::Rgba8UnormSrgb,
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: raw_views.view_formats(),
         })
     })?;
@@ -735,6 +749,7 @@ mod tests {
                 [0.0, 1.0, 0.0, 0.0],
                 [0.0, 0.0, 1.0, 0.0],
             ],
+            position_remainder: [0.0; 3],
             texture_layer: 0,
             route: ActorRigRoute::Compiled,
             tint: 0,

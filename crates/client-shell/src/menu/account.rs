@@ -51,6 +51,8 @@ pub(super) struct MenuAccount {
     pub(super) account_core: Option<launcher_core::AccountCore>,
     /// Sign-in state reported by the core's account control, when bound.
     pub(super) control_auth: Option<AuthState>,
+    /// The bound core's account, renewed every service pass so a retired core's never lingers.
+    pub(super) control_xuid: Option<String>,
     /// Tracks the current browser handoff and suppresses repeated automatic opens.
     pub(super) sign_in_browser: sign_in_browser::SignInBrowser,
     /// Interactive prompts take focus; cached validation keeps the home status label.
@@ -160,6 +162,14 @@ impl MenuRuntime {
     /// Validates the saved account in the background, without taking focus for a prompt.
     pub(super) fn start_cached_sign_in(&mut self) {
         self.begin_sign_in(false);
+    }
+
+    /// Checks the saved account again after the account core reported that its sign-in ended; one
+    /// Microsoft still refuses then prompts the player.
+    pub(super) fn recheck_saved_sign_in(&mut self) {
+        self.account.auth_process = None;
+        self.account.auth_restart_requested = false; // It waited on the helper dropped above.
+        self.account.auth_attempted = false;
     }
 
     /// The saved account's background check is running, as opposed to an interactive prompt.

@@ -3,7 +3,7 @@
 
 use super::{State, cinnabar::extension::facts as wit};
 use anyhow::{Result, bail};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// The installed food table, its foods once listed, and this callback's read count.
 #[derive(Default)]
@@ -12,6 +12,9 @@ pub(super) struct FactsState {
     food: Option<Arc<assets::RuntimeEquipmentCatalog>>,
     /// The `read-foods` list of `food`, built by the first read after the table changes.
     foods: Option<Arc<[wit::FoodItem]>>,
+    /// Effects the current language and packs show neither a name nor an icon for, by ID; none
+    /// until the client supplies them.
+    pub(super) invisible_effects: Option<Arc<[i32]>>,
 }
 
 impl FactsState {
@@ -21,16 +24,13 @@ impl FactsState {
             reads: 0,
             food: self.food.clone(),
             foods: self.foods.clone(),
+            invisible_effects: self.invisible_effects.clone(),
         }
     }
 
     /// Keeps lazy catalog results only when the native catalog is still the frozen one.
     pub(super) fn accept_reads(&mut self, transaction: Self) {
-        if match (&self.food, &transaction.food) {
-            (Some(current), Some(frozen)) => Arc::ptr_eq(current, frozen),
-            (None, None) => true,
-            _ => false,
-        } {
+        if self.same_catalog(transaction.food.as_ref()) {
             self.foods = transaction.foods;
         }
     }
@@ -50,14 +50,34 @@ impl FactsState {
     }
 
     /// Replaces the installation's food table; none leaves every item without food facts.
-    pub fn set_food(&mut self, food: Option<Arc<assets::RuntimeEquipmentCatalog>>) {
-        self.food = food;
-        self.foods = None;
+    pub fn set_food(&mut self, food: Option<&Arc<assets::RuntimeEquipmentCatalog>>) {
+        if !self.same_catalog(food) {
+            self.food = food.cloned();
+            self.foods = None;
+        }
+    }
+
+    /// A replacement catalog invalidates any list prepared against the old one.
+    fn same_catalog(&self, food: Option<&Arc<assets::RuntimeEquipmentCatalog>>) -> bool {
+        match (self.food.as_ref(), food) {
+            (Some(current), Some(next)) => Arc::ptr_eq(current, next),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// The installation's food table, which a reloaded instance inherits.
-    pub fn food(&self) -> Option<Arc<assets::RuntimeEquipmentCatalog>> {
-        self.food.clone()
+    pub fn food(&self) -> Option<&Arc<assets::RuntimeEquipmentCatalog>> {
+        self.food.as_ref()
+    }
+
+    /// Replaces the effects `read-invisible-effects` reports, keeping an equal list. `effects` may
+    /// come in any order; the guest reads each ID once, sorted.
+    pub fn set_invisible_effects(&mut self, effects: &[i32]) {
+        if self.invisible_effects.as_deref() != Some(effects) {
+            let sorted: BTreeSet<_> = effects.iter().copied().collect();
+            self.invisible_effects = Some(sorted.into_iter().collect());
+        }
     }
 
     /// The installed foods `read-foods` reports, listed once per food table.
@@ -202,6 +222,19 @@ impl wit::Host for State {
             return Ok(Err("player-state capability denied".into()));
         }
         Ok(Ok(effect_facts(effect_id)))
+    }
+
+    fn read_invisible_effects(&mut self) -> Result<Result<Vec<i32>, String>> {
+        self.facts.charge()?;
+        if !self.grants.player_state {
+            return Ok(Err("player-state capability denied".into()));
+        }
+        Ok(self
+            .facts
+            .invisible_effects
+            .as_deref()
+            .map(<[i32]>::to_vec)
+            .ok_or_else(|| "invisible effects are unknown before the first frame".into()))
     }
 }
 

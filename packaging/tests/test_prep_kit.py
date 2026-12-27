@@ -1,6 +1,7 @@
 """Stage the preparation kit as the packagers do and check it against the generated list."""
 
 from pathlib import Path
+import json
 import os
 import shutil
 import subprocess
@@ -50,6 +51,27 @@ class PrepKitTests(unittest.TestCase):
         for file in LISTED:
             self.assertTrue((ROOT / file).is_file(), file)
 
+    def test_java_font_kit_ships_only_the_pin(self):
+        pin = "assets/java-font-source.json"
+        self.assertIn(pin, LISTED)
+        source = json.loads((ROOT / pin).read_text())
+        local = {source["archive"], *(Path(name).name for name in source["members"])}
+        self.assertFalse(local.intersection(Path(name).name for name in LISTED))
+        self.assertFalse(any(name.startswith(".local/") or name.endswith(".jar") for name in LISTED))
+
+    def test_rust_bds_and_worldgen_are_outside_first_run_and_player_packages(self):
+        for name in ("unastar", "java-worldgen"):
+            pin = f"assets/{name}-source.json"
+            source = json.loads((ROOT / pin).read_text())
+            self.assertEqual(source["artifact_policy"], "local-only")
+            self.assertNotIn(pin, LISTED)
+        forbidden = {"unastar", "unastar.exe", "server.jar"}
+        self.assertFalse(forbidden.intersection(BINARIES))
+        for platform in ("macos", "linux", "windows"):
+            manifest = bash('resource_manifest "$1"', platform)
+            self.assertEqual(manifest.returncode, 0, manifest.stderr)
+            self.assertFalse(forbidden.intersection(Path(entry).name for entry in manifest.stdout.splitlines()))
+
     def test_every_carrier_text_input_checks_out_with_lf_endings(self):
         # Carriers hash these bytes, so a CRLF checkout would compile carriers that builds
         # from LF checkouts reject. Binary content is never converted and needs no attribute.
@@ -81,6 +103,25 @@ class PrepKitTests(unittest.TestCase):
             sorted(line for line in manifest if line.startswith("prep-kit/")),
             sorted(f"prep-kit/{file}" for file in ["bin/assetc", *LISTED]),
         )
+
+    def test_shared_notices_match_sources_and_are_required_in_each_installer(self):
+        """Keep licenses and source notices together in every payload."""
+        codec = json.loads((ROOT / "assets/bedrock-target.json").read_text())["codec_crate"]
+        vendor = ROOT / "crates/protocol/vendor" / codec
+        resources = self.temp / "resources"
+        result = bash('stage_shared_resources "$1"', str(resources))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = {"assets/THIRD_PARTY_NOTICES.md": ROOT / "THIRD_PARTY_NOTICES.md"}
+        for name in ("LICENSE-MIT", "NOTICE"):
+            expected[f"licenses/{codec}/{name}"] = vendor / name
+        for name in ("bevy-MIT.txt", "wgpu-MIT.txt", "Unifont-OFL-1.1.txt"):
+            expected[f"licenses/{name}"] = ROOT / "assets/licenses" / name
+        for path, source in expected.items():
+            self.assertEqual((resources / path).read_bytes(), source.read_bytes(), path)
+        for platform in ("linux", "macos", "windows"):
+            manifest = bash('resource_manifest "$1"', platform)
+            self.assertEqual(manifest.returncode, 0, manifest.stderr)
+            self.assertFalse(expected.keys() - set(manifest.stdout.splitlines()), platform)
 
     @unittest.skipUnless(shutil.which("pwsh"), "pwsh is required for the Windows staging script")
     def test_windows_staging_matches_unix_staging(self):

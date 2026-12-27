@@ -165,6 +165,16 @@ pub struct FormRender {
     pub root_panel: Option<RectOut>,
 }
 
+impl FormRender {
+    /// A tooltip can depend on a pointer follower outside the culled tree.
+    pub fn same_layout(&self, last: &ViewState, next: &ViewState) -> bool {
+        let tracks = self.report.tracks_pointer
+            || (last.pointer != next.pointer
+                && self.hits.iter().any(|hit| hit.widget.tooltip.is_some()));
+        last.same_geometry(next, tracks)
+    }
+}
+
 /// The `server_form_factory` id the screen controller selects for a model; a
 /// modal form opens the popup instead.
 pub fn form_factory_id(model: &FormModel) -> Option<&'static str> {
@@ -730,29 +740,7 @@ pub fn bind_form_over(
     components: &crate::Components,
     templates: &mut FormTemplates,
 ) -> Option<ResolvedControl> {
-    // Each element takes at least one node. Dropdown options take none until shown.
-    let elements = match model {
-        FormModel::Action(form) => form.elements.len(),
-        FormModel::Custom(form) => form.elements.len(),
-        FormModel::Modal(_) => 0,
-    };
-    if elements > crate::resolve::MAX_NODES {
-        return None;
-    }
-    let template = templates.get(model, catalog, context);
-    let root = template.root.as_ref()?;
-    let mut data = form_data_source(model, &template.context);
-    data.set_components(components.clone());
-    if let Some(id) = template.factory_id {
-        data.set_factory_id(id);
-    }
-    let library = CachedLibrary {
-        library: CatalogLibrary {
-            catalog,
-            context: &template.context,
-        },
-        cache: &template.prototypes,
-    };
+    let (root, data, library) = templates.inputs(model, catalog, context, components)?;
     let mut state = BindState::new();
     let (bound, _) = bind_stateful(root, &data, &library, &mut state);
     (!state.node_budget_exceeded).then_some(bound)
@@ -827,8 +815,19 @@ pub fn render_bound_gated(
     state: &ViewState,
     measures: &mut MeasureCache,
 ) -> FormRender {
-    let neutral = state.layout_part();
-    lay_out_and_emit(bound, root_size, env, &neutral, Some((measures, true)))
+    render_bound_interactive(bound, root_size, env, &state.layout_part(), measures)
+}
+
+/// Gated draws with hits for the current view. Reuse requires both
+/// [`FormRender::same_layout`] and [`FormRender::same_hit_state`].
+pub fn render_bound_interactive(
+    bound: ResolvedControl,
+    root_size: [f64; 2],
+    env: &LayoutEnv,
+    state: &ViewState,
+    measures: &mut MeasureCache,
+) -> FormRender {
+    lay_out_and_emit(bound, root_size, env, state, Some((measures, true)))
 }
 
 /// Lay out, emit, and collect input for a bound tree.

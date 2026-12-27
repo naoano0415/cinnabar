@@ -30,8 +30,7 @@ use bevy::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct WarmView {
     pub msaa: Msaa,
-    pub hdr: bool,
-    pub enhanced: bool,
+    pub format: wgpu::TextureFormat,
     pub shader_pack: bool,
     /// The surface or image format the view finally writes; absent until its target exists.
     pub output: Option<TextureFormat>,
@@ -63,6 +62,18 @@ pub(crate) trait PrewarmPipelines:
 pub(crate) trait PendingPipelines: Resource {
     /// Whether a pipeline a draw may request this frame is still compiling.
     fn pending(&self) -> bool;
+}
+
+/// Keeps transient shader and pipeline objects inside the worker's autorelease pool on Metal.
+pub(crate) fn compile_on_worker<T: Send + 'static>(
+    build: impl FnOnce() -> T + Send + 'static,
+) -> bevy::tasks::Task<T> {
+    bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+        #[cfg(target_os = "macos")]
+        return objc2::rc::autoreleasepool(|_| build());
+        #[cfg(not(target_os = "macos"))]
+        build()
+    })
 }
 
 #[derive(Resource, Default)]
@@ -125,6 +136,10 @@ enum WarmupSet {
 #[derive(Resource)]
 struct WarmupOwner<T>(std::marker::PhantomData<T>);
 
+/// An owner can both warm cached variants and compile its own pipelines.
+#[derive(Resource)]
+struct PendingOwner<T>(std::marker::PhantomData<T>);
+
 /// Idempotent, so plugins that install from both `build` and `finish` may call it twice.
 pub(crate) fn register<T: PrewarmPipelines>(app: &mut App) {
     let Some(render_app) = install(app) else {
@@ -153,9 +168,9 @@ pub(crate) fn register_pending<T: PendingPipelines>(app: &mut App) {
     let Some(render_app) = install(app) else {
         return;
     };
-    if !render_app.world().contains_resource::<WarmupOwner<T>>() {
+    if !render_app.world().contains_resource::<PendingOwner<T>>() {
         render_app
-            .insert_resource(WarmupOwner::<T>(std::marker::PhantomData))
+            .insert_resource(PendingOwner::<T>(std::marker::PhantomData))
             .add_systems(
                 Render,
                 owner_pending::<T>
@@ -231,7 +246,6 @@ type ViewKeys<'w, 's> = Query<
         &'static bevy::render::camera::ExtractedCamera,
         &'static Msaa,
         Option<&'static ViewTarget>,
-        Option<&'static render_scene::EnhancedRendering>,
         Has<render_scene::shaderpack::ShaderPackRendering>,
         Has<Camera3d>,
     ),
@@ -275,17 +289,25 @@ fn collect_views(
     let Ok((views, preflight)) = inputs.get(world) else {
         return;
     };
-    for (camera, msaa, target, enhanced, shader_pack, world_camera) in &views {
+    for (camera, msaa, target, shader_pack, world_camera) in &views {
         let key = WarmView {
             msaa: *msaa,
-            hdr: camera.hdr,
-            enhanced: enhanced.is_some(),
+            format: target.map_or_else(
+                || {
+                    if camera.hdr {
+                        render_scene::SCENE_HDR_FORMAT
+                    } else {
+                        render_scene::SCENE_COLOR_FORMAT
+                    }
+                },
+                ViewTarget::main_texture_format,
+            ),
             shader_pack,
             output: target.and_then(ViewTarget::out_texture_view_format),
         };
         let request = preflight.requested();
         let requested = requested_sample_mode(
-            request.and_then(|request| request.for_view(camera.hdr, enhanced.is_some())),
+            request.and_then(|request| request.for_view(camera.hdr)),
             world_camera,
             shader_pack,
         );
@@ -345,6 +367,11 @@ fn prewarm_owner<T: PrewarmPipelines>(
 
 fn owner_pending<T: PendingPipelines>(owner: Option<Res<T>>, mut registry: ResMut<WarmupRegistry>) {
     registry.pending |= owner.is_some_and(|owner| owner.pending());
+}
+
+/// A cached dependency holds readiness until it compiles or fails permanently.
+pub(crate) fn cache_pending(cache: &PipelineCache, id: CachedRenderPipelineId) -> bool {
+    !progress::settled(cache.get_render_pipeline_state(id))
 }
 
 fn publish_readiness(

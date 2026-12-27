@@ -40,6 +40,10 @@ pub struct MovementInput {
     /// Tick-captured authority that disables travel without discarding device input.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub immobile: bool,
+    /// The terrain around the player is not loaded, so this tick samples no block: the body
+    /// holds its place, velocity, jump delay and last collisions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terrain_wait: bool,
     /// Suppresses this tick's travel while jump state and block contacts still update.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_travel: bool,
@@ -225,7 +229,7 @@ pub(super) fn validate(input: MovementInput) -> Result<(), SimulationError> {
     }
     if input
         .item_use_movement_modifier
-        .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+        .is_some_and(|value| !value.is_finite() || value < 0.0)
     {
         return Err(SimulationError::InvalidItemUseMovementModifier);
     }

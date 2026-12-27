@@ -18,7 +18,7 @@ use thiserror::Error;
 mod outline;
 
 pub use outline::{
-    GlyphAdvances, OutlineFontConfig, compile_outline_font, compile_outline_font_with_fallback,
+    JavaFont, OutlineFontConfig, compile_outline_font, compile_outline_with_overlay,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

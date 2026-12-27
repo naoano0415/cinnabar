@@ -34,7 +34,8 @@ pub(super) fn sample(
         tick::selection::Input {
             clocks,
             geometry: state.geometry_binding,
-            blink: super::super::skin_layers::blink_controller(evaluator.assets, state),
+            skin: &state.skin.clips,
+            blink: super::super::skin_layers::blink_controller(evaluator.layout, state),
             journal: &mut journal,
             replay: true,
             record: false,

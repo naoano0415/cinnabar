@@ -39,6 +39,7 @@ fn host(menu: Option<MenuScreen>) -> SceneHost {
     SceneHost {
         menu,
         over_world: true,
+        shader_comparison: false,
         loading: None,
     }
 }
@@ -93,6 +94,40 @@ fn credits_own_gameplay_input_until_the_session_bound_completion_is_sent() {
     assert!(!runtime.gameplay_input(&player, None));
     runtime.credits_mut().flush(Some(42), |_| Ok(())).unwrap();
     assert!(runtime.gameplay_input(&player, None));
+}
+
+#[test]
+fn action_menu_dismissal_restores_hud_scene_while_the_reply_waits() {
+    use crate::ui_runtime::{FormTransportError, LocalFormAction, flush_form_response};
+
+    let mut player = player_state::PlayerState::new(1);
+    let table = Arc::new(ScreenSettingsTable(HashMap::from([
+        (
+            json_ui::vanilla::Reference::HudHudScreen.as_str(),
+            settings(json!({"render_only_when_topmost":true,"absorbs_input":false})),
+        ),
+        (
+            SERVER_FORM_SCREEN,
+            settings(json!({"render_game_behind":false})),
+        ),
+    ])));
+    let mut runtime = in_world(&mut player, table);
+    assert!(form_admitted(&mut runtime, &mut player));
+    assert_eq!(
+        runtime.scenes(&player, host(None)).visible(false),
+        [Scene::ServerForm]
+    );
+    let identity = runtime.server_forms().active().unwrap().identity;
+    runtime
+        .respond_to_server_form_at(identity, LocalFormAction::Dismiss, 0)
+        .unwrap();
+    assert_eq!(
+        flush_form_response(&mut runtime, |_| false, |_| Err(FormTransportError::Full)),
+        Err(FormTransportError::Full)
+    );
+    let stack = runtime.scenes(&player, host(None));
+    assert!(stack.visible(false).contains(&Scene::Hud));
+    assert!(!stack.receives_input(Scene::Gameplay));
 }
 
 // Only the HUD over the world: clicks reach gameplay and the mouse is captured.
@@ -176,6 +211,7 @@ fn resource_pack_reload_cover_blocks_gameplay_and_menu_input() {
     let launcher = SceneHost {
         menu: Some(MenuScreen::Settings),
         over_world: false,
+        shader_comparison: false,
         loading: None,
     };
     assert_eq!(
@@ -190,6 +226,7 @@ fn resource_pack_reload_cover_blocks_gameplay_and_menu_input() {
     let world_entry = SceneHost {
         menu: None,
         over_world: false,
+        shader_comparison: false,
         loading: Some(ui::LoadingStage::BuildingTerrain),
     };
     let scenes = runtime.scenes(&player_runtime, world_entry);
@@ -340,6 +377,7 @@ fn launcher_scene_policy_ignores_json_ui_menu_roots() {
     let launcher = SceneHost {
         menu: Some(MenuScreen::Home),
         over_world: false,
+        shader_comparison: false,
         loading: None,
     };
     assert!(!runtime.scenes(&player, launcher).steals_mouse());
@@ -668,6 +706,7 @@ fn a_form_over_a_container_ends_the_drag_in_flight() {
         secondary_pressed: false,
         secondary_released: false,
         shift: false,
+        quick_move: false,
         holding: true,
         hit: Some(hit),
         hit_stack: None,
@@ -907,11 +946,13 @@ fn every_scene_layer_is_its_place_in_the_stack() {
     let menu = SceneHost {
         menu: Some(MenuScreen::Pause),
         over_world: true,
+        shader_comparison: false,
         loading: None,
     };
     let loading = SceneHost {
         menu: None,
         over_world: true,
+        shader_comparison: false,
         loading: Some(ui::LoadingStage::ChangingDimension),
     };
     let mut seen = std::collections::BTreeSet::new();
@@ -954,5 +995,36 @@ fn input_goes_to_the_top_scene() {
     assert_eq!(
         runtime.input_scene(&player, host(Some(MenuScreen::Pause))),
         Scene::Menu(MenuScreen::Pause)
+    );
+}
+
+#[test]
+fn shader_comparison_draws_the_world_and_keeps_the_cursor() {
+    let mut player = player_state::PlayerState::new(1);
+    let reference = json_ui::vanilla::Reference::SettingsScreenControlsAndSettings.as_str();
+    let table = Arc::new(ScreenSettingsTable(HashMap::from([(
+        reference,
+        settings(
+            json!({"render_game_behind":false,"absorbs_input":false,"should_steal_mouse":true}),
+        ),
+    )])));
+    let runtime = in_world(&mut player, table);
+    let ordinary = host(Some(MenuScreen::Settings));
+    let comparison = SceneHost {
+        shader_comparison: true,
+        ..ordinary
+    };
+    let scene = runtime.scenes(&player, comparison);
+    assert_eq!(scene.input_targets(), [Scene::Menu(MenuScreen::Settings)]);
+    let top = scene.top().unwrap();
+    assert!(top.settings.render_game_behind);
+    assert!(!top.settings.should_steal_mouse);
+    assert!(
+        !runtime
+            .scenes(&player, ordinary)
+            .top()
+            .unwrap()
+            .settings
+            .render_game_behind
     );
 }

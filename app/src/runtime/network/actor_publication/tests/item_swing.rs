@@ -10,7 +10,12 @@ use session_world::ClientWorld;
 
 /// Installs an original component-defined item through the registry and inventory owners.
 fn select_authored_swing(world: &mut World, ticks: u32) {
-    let identifier: Arc<str> = "fixture:long_swing".into();
+    select_item(world, "fixture:long_swing", ticks);
+}
+
+/// Equips a named item so presentation sees its identifier and swing duration.
+fn select_item(world: &mut World, identifier: &str, ticks: u32) {
+    let identifier: Arc<str> = identifier.into();
     let network_id = 300;
     let mut client = world.resource_mut::<ClientWorld>();
     assert!(
@@ -80,6 +85,64 @@ fn select_authored_swing(world: &mut World, ticks: u32) {
 }
 
 #[test]
+fn java_sword_blocks_only_while_use_is_free_of_interactions() {
+    use client_interaction::block_use::BlockUseRuntime;
+    use gameplay::block_use::{LocalUse, RepeatClock};
+    use protocol::ItemUseTrigger::{PlayerInput, SimulationTick};
+
+    let mut world = custom_emotes::fixture();
+    select_item(&mut world, "fixture:iron_sword", 6);
+    let mut settings = ui::UserSettings::default();
+    settings.video.java_animations = true;
+    world
+        .resource_mut::<client_presentation::camera::CameraSettingsAuthority>()
+        .replace(1, &settings)
+        .unwrap();
+    crate::block_use::published_tests::hold(&mut world, &mut Default::default(), vec![], vec![2]);
+    let blocking = |world: &mut World| {
+        world.run_system_cached(super::advance_actor_frame).unwrap();
+        world
+            .resource::<ClientWorld>()
+            .stream()
+            .unwrap()
+            .authority()
+            .actor(1)
+            .unwrap()
+            .is_using_item()
+    };
+    assert!(blocking(&mut world));
+
+    world.init_resource::<BlockUseRuntime>();
+    let clock = RepeatClock::for_game_mode(Duration::ZERO, false, 0.0, None);
+    let mut runtime = world.resource_mut::<BlockUseRuntime>();
+    runtime.record(PlayerInput, clock.now, 1, LocalUse::Interact, true, clock);
+    assert!(!blocking(&mut world), "an interaction ends the pose");
+    let mut runtime = world.resource_mut::<BlockUseRuntime>();
+    runtime.forget_press_resolution();
+    runtime.observe_use(true, true, false, false);
+    assert!(
+        !blocking(&mut world),
+        "a pending press must not flash the pose"
+    );
+    let mut runtime = world.resource_mut::<BlockUseRuntime>();
+    runtime.record(PlayerInput, clock.now, 2, LocalUse::Nothing, false, clock);
+    assert!(blocking(&mut world), "a fresh air press can block");
+    let mut runtime = world.resource_mut::<BlockUseRuntime>();
+    runtime.record(
+        SimulationTick,
+        clock.now,
+        3,
+        LocalUse::Interact,
+        true,
+        clock,
+    );
+    assert!(
+        !blocking(&mut world),
+        "a held interaction clears the use flag"
+    );
+}
+
+#[test]
 fn final_publication_preserves_authored_swing_ticks_without_attack_input() {
     let authored_ticks = 19;
     let mut world = custom_emotes::fixture();
@@ -139,11 +202,88 @@ fn final_publication_preserves_authored_swing_ticks_without_attack_input() {
     }
 }
 
+/// A mod's swing speed redraws both animations on their own durations, without another swing.
+#[test]
+fn final_publication_resamples_mod_swing_speed_in_both_animation_modes() {
+    for java in [false, true] {
+        for speed in [0.5, 2.0] {
+            let mut world = custom_emotes::fixture();
+            let authored_ticks = 19;
+            select_authored_swing(&mut world, authored_ticks);
+            let mut user = ui::UserSettings::default();
+            user.video.java_animations = java;
+            let mut settings =
+                world.resource_mut::<client_presentation::camera::CameraSettingsAuthority>();
+            settings.replace(1, &user).unwrap();
+            settings.set_hand_motion(Some(client_presentation::camera::HandMotion {
+                swing_speed: speed,
+                ..Default::default()
+            }));
+            world.init_resource::<client_interaction::movement::MovementTicker>();
+            world.init_resource::<client_interaction::movement::LocalMovementEffectTimeline>();
+            world.init_resource::<client_interaction::melee::SwingTracker>();
+            for tick in 1..=16_u64 {
+                let mut ticker = client_interaction::movement::MovementTicker::default();
+                *ticker = gameplay::test_support::survival_mining::ticker_with_ticks(tick);
+                let (authority, completed_tick) = (
+                    ticker.interaction_authority_identity(),
+                    ticker.completed_tick(),
+                );
+                world.insert_resource(ticker);
+                let mut effects = world
+                    .resource_mut::<client_interaction::movement::LocalMovementEffectTimeline>();
+                effects.begin_frame();
+                MovementEffectSource::commit_successful_tick(&mut **effects);
+                world
+                    .resource_mut::<Time<bevy::time::Real>>()
+                    .advance_by(Duration::from_millis(50));
+                world.run_system_cached(super::advance_actor_frame).unwrap();
+                if tick == 1 {
+                    let mut tracker =
+                        world.resource_mut::<client_interaction::melee::SwingTracker>();
+                    tracker.sync_ticks_for_item(
+                        authority,
+                        completed_tick,
+                        &Default::default(),
+                        Some(authored_ticks),
+                    );
+                    assert!(tracker.try_swing(completed_tick, authored_ticks as i32));
+                }
+                world.run_system_cached(prepare_actor_render_frame).unwrap();
+                let alpha = world
+                    .resource::<client_interaction::movement::LocalPhysicsController>()
+                    .tick_alpha();
+                let elapsed = tick.saturating_sub(2) as f32 + if tick > 1 { alpha } else { 0.0 };
+                let expected = |duration: f32| {
+                    let phase = elapsed / duration * speed;
+                    if phase < 1.0 { phase } else { 0.0 }
+                };
+                let rig = world
+                    .resource::<ClientWorld>()
+                    .stream()
+                    .unwrap()
+                    .authority()
+                    .actor_rig(1)
+                    .unwrap();
+                for hand in rig.hand {
+                    assert!((hand.attack_time - expected(authored_ticks as f32)).abs() < 1e-6);
+                }
+                assert!(
+                    (rig.java.swing_progress(alpha)
+                        - expected(actor_animation::ACTOR_SWING_TICKS as f32))
+                    .abs()
+                        < 1e-6
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn server_swings_preserve_the_independent_java_restart_guard() {
     let mut world = custom_emotes::fixture();
     let (network, mut captured) = client_runtime::network::NetworkHandle::<
-        crate::runtime::network::resource_packs::PackApplication,
+        client_packs::resource_packs::PackApplication,
     >::stub_capturing_packets();
     world.insert_resource(network);
     let authored_ticks = 19;
@@ -276,7 +416,7 @@ fn server_swing_echo_uses_inventory_authority_before_the_next_tick() {
         swings.published_progress(tick);
         world.insert_resource(swings);
         let (network, mut captured) = client_runtime::network::NetworkHandle::<
-            crate::runtime::network::resource_packs::PackApplication,
+            client_packs::resource_packs::PackApplication,
         >::stub_capturing_packets();
         world.insert_resource(network);
         world

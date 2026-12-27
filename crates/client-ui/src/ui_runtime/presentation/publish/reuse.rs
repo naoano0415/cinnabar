@@ -206,10 +206,11 @@ impl UiPresentationRuntime {
             .engine
             .as_deref()
             .is_some_and(ui_engine::engine::FormEngine::texture_completions_waiting);
-        // Closed-inventory preparation runs on a worker that only builds service; it finishes
-        // during idle frames rather than on the frame that opens the inventory.
-        let preparing = self.engine_inventory_preparation_pending();
-        artwork | images | decodes | preparing | self.images.session_icons.packing()
+        artwork
+            | images
+            | decodes
+            | self.projections.preparing_inventory
+            | self.images.session_icons.packing()
     }
 
     /// Records the frame just built from `inputs` for later repeats.
@@ -261,7 +262,11 @@ impl UiPresentationRuntime {
         self.finish_repeated_hud_paints(now_millis);
         // The replay touched the paints' animation components as their paints would; a build
         // ends its frame by retiring what nothing touched, and so does a repeat.
-        self.end_animation_frame();
+        self.screens.mod_ui.repeat_panel(now_millis as f64 / 1000.0);
+        // OreUI retires untouched controls on end_frame. A repeat keeps the whole menu alive.
+        if let Some(engine) = self.engine.as_ref() {
+            engine.animator().end_frame();
+        }
     }
 
     /// Whether this repeated frame is built and compared instead: always when verifying, every

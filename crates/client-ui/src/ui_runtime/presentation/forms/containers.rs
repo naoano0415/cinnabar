@@ -18,7 +18,7 @@ use ui_screens::containers::{ContainerInput, ScreenLayout};
 use ui_screens::furnace_book::Entries;
 use ui_screens::recipe_book::BookEntry;
 
-use super::super::{HudFrame, UiPresentationError, UiPresentationRuntime};
+use super::super::{HudFrame, UiPresentationRuntime};
 use super::preview_renderer::PreviewRenderer;
 use crate::ui_runtime::{
     UiRuntime, inventory_actions::recipe_book_entries,
@@ -225,11 +225,6 @@ pub(super) fn screen_layout(
     })
 }
 
-/// Whether the engine has a vanilla screen for the open inventory or window.
-pub fn engine_screen_for(player_runtime: &player_state::PlayerState, runtime: &UiRuntime) -> bool {
-    screen_layout(player_runtime, runtime, None).is_some()
-}
-
 /// The vanilla screen the open inventory or container draws, including the storage variant
 /// (barrel, shulker box, ender chest) its retained block entity selects.
 pub fn container_screen_reference(
@@ -283,8 +278,7 @@ pub fn beacon_pyramid_level(
     Some(4)
 }
 
-/// Reads the open station's block for its screen: the beacon's pyramid level,
-/// the crafter's disabled slots and its `triggered_bit`.
+/// Returns whether the open station or mount supplied new screen state.
 pub fn observe_station_block(
     player_runtime: &player_state::PlayerState,
     runtime: &mut UiRuntime,
@@ -292,12 +286,12 @@ pub fn observe_station_block(
     station_triggered: impl FnOnce([i32; 3]) -> Option<bool>,
     beacon_level: impl FnOnce([i32; 3]) -> Option<u8>,
     now_millis: u64,
-) {
+) -> bool {
     let ledger = runtime.inventory_ledger(player_runtime);
     let (Some(kind), Some(position), Some(world)) =
         (ledger.window_kind(), ledger.window_position(), world)
     else {
-        return;
+        return false;
     };
     if kind == WindowKind::Horse {
         let identifier = ledger
@@ -312,76 +306,66 @@ pub fn observe_station_block(
             .map_or(MountEquipment::Unresolved, |unique| {
                 world.actor_mount_equipment(unique)
             });
-        runtime.screen_state_mut().mount_identifier = identifier;
-        runtime.screen_state_mut().mount_equipment = equipment;
-        return;
+        let screen = runtime.screen_state_mut();
+        let changed = screen.mount_identifier != identifier || screen.mount_equipment != equipment;
+        screen.mount_identifier = identifier;
+        screen.mount_equipment = equipment;
+        return changed;
     }
     let nbt = world.block_entity_compound(position.into());
     let integer = |key: &str| nbt.as_ref().and_then(|nbt| nbt.integer(key));
     match kind {
         // The level is not part of the beacon's block data; it comes from the blocks below.
         WindowKind::Beacon => {
-            runtime.screen_state_mut().beacon_level = beacon_level(position)
+            let level = beacon_level(position)
                 .or_else(|| integer("Levels").and_then(|levels| u8::try_from(levels).ok()));
+            std::mem::replace(&mut runtime.screen_state_mut().beacon_level, level) != level
         }
         WindowKind::Crafter => {
             let disabled = integer("disabled_slots").map_or(0, |mask| mask as u16);
             let powered = station_triggered(position);
-            runtime
-                .screen_state_mut()
-                .crafter
-                .observe(disabled, powered, now_millis);
+            let crafter = &mut runtime.screen_state_mut().crafter;
+            let previous = crafter.clone();
+            crafter.observe(disabled, powered, now_millis);
+            *crafter != previous
         }
-        _ => {}
+        _ => false,
     }
 }
 
 impl UiPresentationRuntime {
-    /// Draw the open inventory or container through the engine. `Ok(false)`
-    /// leaves the screen to the Java-styled path.
+    /// Draws the open inventory or container.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn append_engine_container(
+    pub(in crate::ui_runtime::presentation) fn append_container_scene(
         &mut self,
         player_runtime: &player_state::PlayerState,
         runtime: &UiRuntime,
-        previous: Option<&EngineFrame>,
         nodes: &mut Vec<UiNode>,
         next: &mut u32,
         metrics: TextMetrics,
-        width: f32,
-        height: f32,
-    ) -> Result<bool, UiPresentationError> {
-        if !self.hud.hud_frame.engine_containers || !runtime.inventory_open() {
-            return Ok(false);
+        size: [f32; 2],
+    ) {
+        let previous = self.projections.previous_container.take();
+        if !runtime.inventory_open() {
+            return;
         }
-        let window_text = &self.hud.hud_frame.window_text;
-        let Some(layout) =
-            screen_layout(player_runtime, runtime, window_text.block_entity.as_deref())
-        else {
-            return Ok(false);
+        let block_entity = self.hud.hud_frame.window_text.block_entity.as_deref();
+        let Some(layout) = screen_layout(player_runtime, runtime, block_entity) else {
+            return;
         };
-        let size = [width, height];
-        match self.render_container(
-            player_runtime,
-            runtime,
-            layout,
-            previous,
-            nodes,
-            next,
-            metrics,
-            size,
-            false,
-        ) {
-            Some(frame) => {
-                self.projections.container = Some((frame, layout));
-                Ok(true)
-            }
-            // A screen the engine cannot draw hands containers back to the Java path.
-            None => {
-                self.hud.hud_frame.engine_containers = false;
-                Ok(false)
-            }
-        }
+        self.projections.container = self
+            .render_container(
+                player_runtime,
+                runtime,
+                layout,
+                previous.as_ref().map(|(frame, _)| frame),
+                nodes,
+                next,
+                metrics,
+                size,
+                false,
+            )
+            .map(|frame| (frame, layout));
     }
 
     /// Prepares the closed inventory's resolution, layout and textures without painting it or
@@ -393,7 +377,7 @@ impl UiPresentationRuntime {
         metrics: TextMetrics,
         size: [f32; 2],
     ) {
-        if !self.hud.hud_frame.engine_containers || runtime.inventory_open() {
+        if runtime.inventory_open() {
             return;
         }
         let Some(renderer) = self.engine.as_deref() else {
@@ -425,6 +409,7 @@ impl UiPresentationRuntime {
             size,
             true,
         );
+        self.projections.preparing_inventory = self.engine_inventory_preparation_pending();
     }
 
     /// Requests closed-screen artwork only when its retained preparation sources changed.
@@ -433,7 +418,7 @@ impl UiPresentationRuntime {
         player: &player_state::PlayerState,
         runtime: &UiRuntime,
     ) -> bool {
-        if !self.hud.hud_frame.engine_containers || runtime.inventory_open() {
+        if runtime.inventory_open() {
             return false;
         }
         let Some(engine) = self.engine.as_deref() else {
@@ -481,9 +466,8 @@ impl UiPresentationRuntime {
         });
         let mut source = ContainerAuthority::new(player_runtime, runtime);
         if !prepare {
-            let now = self.time.clock.seconds();
             let blink = &mut self.screens.container_caret;
-            source.show_caret(|revision| blink.shown(revision, now));
+            source.show_caret(|revision| blink.tracked(revision, &self.time.clock));
         }
         let items = container_frame(&self.hud.hud_frame);
         let id_aux = id_aux_icons(&source, &items, |id| self.item_icon(id, 0));
@@ -496,12 +480,14 @@ impl UiPresentationRuntime {
             .and_then(|_| tooltip_text(&window_text.tooltip));
         let preview_view = std::cell::Cell::new(None);
         let mut preview = PreviewRenderer {
+            pair: self.live_pair_bounds(),
             preview: self.hud.hud_frame.player_preview,
             view: Some(&preview_view),
             ..PreviewRenderer::default()
         };
         let mut renderers: [&mut dyn CustomRenderer; 1] = [&mut preview];
         let translate = |key: &str| runtime.translation(key);
+        let time = self.time.clock.engine();
         let mut paint_frame = PaintFrame {
             layouts: &mut self.text.layouts,
             font: &self.text.font,
@@ -511,7 +497,7 @@ impl UiPresentationRuntime {
             content: [width, height],
             translate: &translate,
             language: runtime.text_generation(),
-            now: self.time.clock.seconds(),
+            now: time.seconds(),
             nodes,
             next,
             renderers: &mut renderers,
@@ -521,8 +507,10 @@ impl UiPresentationRuntime {
             title: &title,
             previous,
             pointer: runtime.inventory_pointer_gui(),
+            controller: runtime.screen_state().controller.position().is_some(),
             tooltip: tooltip.as_deref(),
             clocks: &self.time.scene_clock,
+            dynamic_renderer: PreviewRenderer::handles,
             id_aux: &id_aux,
         };
         let drawn = if prepare {
@@ -549,6 +537,20 @@ impl UiPresentationRuntime {
                 .containers
                 .paint(renderer, &source, &items, input, &mut paint_frame)
         };
+        if prepare {
+            time.holds_until(Some(f64::INFINITY));
+        } else if let (Some(old), Some(new)) = (previous, &drawn)
+            && old.hits == new.hits
+            && old.scale == new.scale
+            && old.origin == new.origin
+        {
+            time.holds_until(
+                self.screens
+                    .containers
+                    .retained_paint()
+                    .and_then(|paint| renderer.retained_holds_until(paint)),
+            );
+        }
         if let Some(view) = preview_view.get() {
             self.preview.player_preview_view = view;
         }
@@ -596,9 +598,14 @@ impl UiPresentationRuntime {
         self.screens.containers.inventory_preparation_pending()
     }
 
-    /// The container frame the engine drew last build, if any.
+    /// The container frame the last build drew, if any.
     pub fn engine_container_frame(&self) -> Option<&EngineFrame> {
         self.projections.container.as_ref().map(|(frame, _)| frame)
+    }
+
+    /// The layout the open container's text field last painted with, for stepping its caret.
+    pub fn container_edit_layout(&self) -> Option<&ui::TextLayout> {
+        self.engine_container_frame()?.edit_layout()
     }
 
     /// The ledger cell under a container-screen point (virtual px equal GUI px).
@@ -607,8 +614,7 @@ impl UiPresentationRuntime {
         layout.hit(frame, gui)
     }
 
-    /// The cells the engine-drawn container screen shows, each with a point a press there
-    /// reaches; empty when the fallback renderer draws the screen.
+    /// The cells the drawn container screen shows, each with a point a press there reaches.
     pub fn engine_container_cells(&self) -> Vec<(InventoryCellHit, [f32; 2])> {
         let Some((frame, layout)) = self.projections.container.as_ref() else {
             return Vec::new();
@@ -622,6 +628,15 @@ impl UiPresentationRuntime {
         } else {
             layout.cells(frame)
         }
+    }
+
+    /// The item tabs the engine-drawn container screen shows and lets a press open.
+    pub fn engine_container_tabs(&self) -> impl Iterator<Item = u8> {
+        self.engine_container_frame()
+            .into_iter()
+            .flat_map(|frame| frame.hits.iter())
+            .filter(|region| region.enabled)
+            .filter_map(ui_screens::recipe_book::item_tab)
     }
 
     /// The press sound the pack declares on the enabled container-screen control under a point.

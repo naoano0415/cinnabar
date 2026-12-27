@@ -86,7 +86,7 @@ fn item_facts_report_installed_food() {
             .food
     };
     assert!(apple(&mut state).is_none());
-    state.facts.set_food(Some(food()));
+    state.facts.set_food(Some(&food()));
     let food = apple(&mut state).unwrap();
     assert_eq!(food.nutrition, 4);
     assert!((food.saturation_modifier - 0.3).abs() < 1e-6);
@@ -106,7 +106,7 @@ fn item_facts_report_installed_food() {
 fn foods_list_installed_food_under_resolvable_identifiers() {
     let mut state = state();
     assert!(state.read_foods().unwrap().unwrap().is_empty());
-    state.facts.set_food(Some(food()));
+    state.facts.set_food(Some(&food()));
     let foods = state.read_foods().unwrap().unwrap();
     let identifiers: Vec<_> = foods.iter().map(|item| item.identifier.as_str()).collect();
     assert_eq!(identifiers, ["minecraft:apple", "minecraft:cooked_mutton"]);
@@ -137,7 +137,7 @@ fn foods_are_bounded_for_the_guest() {
             .map(|index| entry(&format!("fixture:food_{index:04}"), 1, 0.5)),
     );
     let mut state = state();
-    state.facts.set_food(Some(table(&entries)));
+    state.facts.set_food(Some(&table(&entries)));
     let foods = state.read_foods().unwrap().unwrap();
     assert_eq!(foods.len(), mod_api::facts::MAX_FOOD_ITEMS);
     assert_eq!(foods[0].identifier, "fixture:food_0000");
@@ -192,12 +192,35 @@ fn effect_facts_report_name_and_icon() {
     assert!(state.read_effect(1000).unwrap().unwrap().is_none());
 }
 
+/// The reported effects follow the client's packs and language, also in a frozen callback. Before
+/// the client supplies them, as during `init`, the read fails instead of reporting none.
+#[test]
+fn invisible_effects_follow_the_client() {
+    let mut state = state();
+    assert!(state.read_invisible_effects().unwrap().is_err());
+    state.facts.set_invisible_effects(&[16, 23]);
+    assert_eq!(state.read_invisible_effects().unwrap().unwrap(), [16, 23]);
+    assert_eq!(
+        state.facts.transaction().invisible_effects.as_deref(),
+        Some(&[16, 23][..])
+    );
+    state.facts.set_invisible_effects(&[23, 16, 23]);
+    assert_eq!(state.read_invisible_effects().unwrap().unwrap(), [16, 23]);
+    state.facts.set_invisible_effects(&[]);
+    assert!(state.read_invisible_effects().unwrap().unwrap().is_empty());
+}
+
 /// Facts require player-state authority and have their own per-callback read budget.
 #[test]
 fn facts_are_granted_and_bounded_separately() {
     let mut denied = State::new(ModGrants::default(), String::new(), Default::default());
     assert!(denied.read_effect(1).unwrap().is_err());
     assert!(denied.read_foods().unwrap().is_err());
+    denied.facts.set_invisible_effects(&[16]);
+    assert_eq!(
+        denied.read_invisible_effects().unwrap().unwrap_err(),
+        "player-state capability denied"
+    );
     assert!(
         denied
             .read_item("minecraft:apple".into(), 0)
@@ -227,4 +250,18 @@ fn facts_are_granted_and_bounded_separately() {
     );
     state.facts.begin();
     assert!(state.read_effect(1).unwrap().is_ok());
+}
+
+#[test]
+fn cached_foods_survive_repeat_install_and_ignore_old_completions() {
+    let mut facts = FactsState::default();
+    let first = food();
+    facts.set_food(Some(&first));
+    let list = facts.foods();
+    facts.set_food(Some(&first));
+    assert!(Arc::ptr_eq(&list, &facts.foods()));
+    let frozen = facts.transaction();
+    facts.set_food(Some(&table(&[])));
+    facts.accept_reads(frozen);
+    assert!(facts.foods().is_empty());
 }

@@ -22,13 +22,10 @@ impl Evaluator<'_> {
             .checked_add(expression.op_count as usize)
             .ok_or(EvalError::Invalid)?;
         let ops = self.ops().get(first..end).ok_or(EvalError::Invalid)?;
-        if let Some(cacheable) = budget.static_draw.as_mut() {
-            *cacheable &= self.program.is_none()
-                && super::attachable::static_draw::expression_is_static(
-                    self.assets,
-                    expression_index,
-                    false,
-                );
+        if let Some(proof) = &mut budget.static_draw
+            && (self.program.is_some() || !proof.accepts(self.assets, ops))
+        {
+            budget.static_draw = None;
         }
         // Observed owner predicates restore their writes; ordinary evaluations clear temps here.
         if reads.is_none() {
@@ -41,7 +38,7 @@ impl Evaluator<'_> {
             && let Some(Some(program)) = self.layout.numeric.get(expression_index)
             && program.accepts(self, variables)
         {
-            match program.run(self, variables, this, budget, stack) {
+            match program.run(self, variables, this, budget, stack)? {
                 numeric::Outcome::Complete(value) => return Ok(MolangValue::Number(value)),
                 numeric::Outcome::Resume(offset) => pc = offset,
             }

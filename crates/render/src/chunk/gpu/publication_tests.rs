@@ -41,8 +41,6 @@ pub(in crate::chunk) fn noop_gpu_publication_app(
         .insert_resource(TransparentPresentationFence::default())
         .insert_resource(TransparentRetirementFence::default())
         .insert_resource(TransparentSortRuntime::default())
-        .insert_resource(TransparentWitnessRequest::default())
-        .insert_resource(TransparentWitnessEvidence::default())
         .insert_resource(GpuUpdateFairness::default())
         .init_resource::<render_scene::ChunkInstanceChanges>();
     app.world_mut()
@@ -886,7 +884,6 @@ fn manual_transfer_downstream_gpu_subgate_prepares_exact_6951_allocation_manifes
         cohort: RenderViewCohort::new(0, [65, 65], 16),
         source_cohort: None,
         target_columns: None,
-        target_keys: Some(Arc::from(expected.keys().copied().collect::<Vec<_>>())),
         manifest: Arc::from(
             expected
                 .iter()
@@ -966,11 +963,10 @@ fn identical_indirect_commands_are_not_rewritten() {
         first_instance: 0,
     }; 4];
     let mut arena = app.world_mut().resource_mut::<ChunkGpuArena>();
-    let bytes =
-        4 * (INDEXED_INDIRECT_BYTES + crate::chunk::gpu::arena::buffers::INDIRECT_OFFSET_BYTES);
+    let stride = INDEXED_INDIRECT_BYTES + crate::chunk::gpu::arena::buffers::INDIRECT_OFFSET_BYTES;
     assert_eq!(
         upload_indirect_commands_if_changed(&mut arena, &device, &queue, &commands).unwrap(),
-        bytes
+        4 * stride
     );
     assert_eq!(
         upload_indirect_commands_if_changed(&mut arena, &device, &queue, &commands).unwrap(),
@@ -980,7 +976,19 @@ fn identical_indirect_commands_are_not_rewritten() {
     changed[1].instance_count = 4;
     assert_eq!(
         upload_indirect_commands_if_changed(&mut arena, &device, &queue, &changed).unwrap(),
-        bytes
+        stride
+    );
+    assert_eq!(
+        upload_indirect_commands_if_changed(&mut arena, &device, &queue, &changed[..2]).unwrap(),
+        0
+    );
+    assert_eq!(
+        upload_indirect_commands_if_changed(&mut arena, &device, &queue, &commands).unwrap(),
+        3 * stride
+    );
+    assert_eq!(
+        arena.uploaded_indirect_bytes,
+        bytemuck::cast_slice::<_, u8>(&commands)
     );
 }
 
@@ -1005,8 +1013,13 @@ fn uploaded_indirect_commands_carry_planned_draws_in_their_offsets() {
     ];
     let commands: Vec<DrawIndexedIndirectArgs> =
         planned.iter().map(|&words| bytemuck::cast(words)).collect();
-    let written =
+    let mut initial = commands.clone();
+    initial[1].base_vertex = 88;
+    initial[1].first_instance = 32;
+    let written = upload_indirect_commands_if_changed(&mut arena, device, queue, &initial).unwrap();
+    let patched =
         upload_indirect_commands_if_changed(&mut arena, device, queue, &commands).unwrap();
+    assert_eq!(patched * commands.len() as u64, written);
     let args = read_buffer(
         device,
         queue,

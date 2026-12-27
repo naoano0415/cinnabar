@@ -11,11 +11,14 @@ use bevy::{
         mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel},
     },
     prelude::*,
-    window::{CursorMoved, CursorOptions, Ime, PrimaryWindow, WindowEvent, WindowFocused},
+    window::{
+        CursorOptions, Ime, PrimaryWindow, RawCursorMoved, WindowEvent, WindowEventSystems,
+        WindowFocused,
+    },
 };
 use developer_control::{
-    input::{Control, InputPlan, MouseButton as ControlButton, yaw_difference},
-    protocol::{InputCommand, Look, Pointer, Wheel, WheelUnit},
+    input::{Control, InputPlan, MouseButton as ControlButton, look_at_angles, yaw_difference},
+    protocol::{InputCommand, Look, LookAt, Pointer, Wheel, WheelUnit},
 };
 use semantic_input::PhysicalControl;
 use serde_json::{Value, json};
@@ -25,7 +28,7 @@ use {
     client_presentation::local_player::LocalPlayerFrameSet,
     client_presentation::local_player::LocalViewPose, client_shell::physical_input::DESKTOP_KEYS,
     client_shell::physical_input::mouse_button_code, client_state::DrivenInput,
-    session_world::bedrock_camera_rotation,
+    session_world::ClientWorld, session_world::bedrock_camera_rotation,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,19 +62,16 @@ pub(super) struct Driver {
     text: VecDeque<String>,
     /// The OS focus last reported, restored when control is handed back.
     real_focus: Option<bool>,
-    focus_cursor: MessageCursor<WindowFocused>,
 }
 
 pub(super) fn configure(app: &mut App) {
-    app.add_message::<WindowEvent>()
-        .init_resource::<Driver>()
-        .add_systems(PreUpdate, inject.before(InputSystems))
-        .add_systems(
-            Update,
-            apply_look
-                .after(FlyCameraUpdateSet)
-                .before(LocalPlayerFrameSet::Physics),
-        );
+    configure_events(app);
+    app.add_systems(
+        Update,
+        apply_look
+            .after(FlyCameraUpdateSet)
+            .before(LocalPlayerFrameSet::Physics),
+    );
 }
 
 pub(super) fn apply(world: &mut World, command: &InputCommand) -> Result<Value, String> {
@@ -141,6 +141,47 @@ pub(super) fn apply(world: &mut World, command: &InputCommand) -> Result<Value, 
     Ok(json!({ "driven": true, "held": held }))
 }
 
+/// Resolves an actor id or world position into Bedrock angles, then turns the player's view
+/// through the same input path raw `look` uses.
+pub(super) fn look_at(world: &mut World, aim: &LookAt) -> Result<Value, String> {
+    let eye = world
+        .get_resource::<LocalViewPose>()
+        .map(|view| view.eye_translation().to_array())
+        .ok_or("look_at needs a local view pose")?;
+    let target = match (aim.unique_id, aim.position) {
+        (Some(id), None) => {
+            let stream = world
+                .get_resource::<ClientWorld>()
+                .and_then(ClientWorld::stream)
+                .ok_or("look_at by unique_id needs an active world")?;
+            stream
+                .authority()
+                .remote_actors()
+                .find(|actor| actor.unique_id == id)
+                .map(|actor| actor.position)
+                .ok_or_else(|| format!("actor {id} is not tracked"))?
+        }
+        (None, Some(position)) => position,
+        _ => return Err("look_at needs exactly one of unique_id or position".into()),
+    };
+    let mut look = look_at_angles(eye, target)?;
+    look.pitch = clamp_pitch(look.pitch);
+    look.frames = aim.frames;
+    let applied = apply(
+        world,
+        &InputCommand {
+            look: Some(look),
+            ..Default::default()
+        },
+    )?;
+    Ok(json!({
+        "driven": applied["driven"],
+        "eye": eye,
+        "target": target,
+        "view_angles_bedrock_degrees": { "yaw": look.yaw, "pitch": look.pitch },
+    }))
+}
+
 impl Driver {
     fn press(&mut self, physical: Physical, frames: Option<u32>) {
         match self.held.iter_mut().find(|(held, _)| *held == physical) {
@@ -208,31 +249,35 @@ fn resolve(
     }
 }
 
-/// Emits queued edges and expires taps; while driven, the window counts as focused and
-/// captured without the OS cursor ever being grabbed.
-#[allow(clippy::too_many_arguments)]
-fn inject(
+/// Queue raw input before Bevy translates it, then handle focus before key releases.
+fn configure_events(app: &mut App) {
+    app.init_resource::<Driver>().add_systems(
+        PreUpdate,
+        (
+            inject.before(WindowEventSystems),
+            update_focus
+                .after(WindowEventSystems)
+                .after(super::cursor_isolation::begin)
+                .before(InputSystems),
+        ),
+    );
+}
+
+/// A driven window retains focus and held keys without grabbing the OS cursor.
+fn update_focus(
     driven: Option<Res<DrivenInput>>,
     mut driver: ResMut<Driver>,
-    mut isolation: Option<ResMut<super::cursor_isolation::Isolation>>,
-    focus: Res<Messages<WindowFocused>>,
-    mut window: Query<(Entity, &mut Window, &mut CursorOptions), With<PrimaryWindow>>,
-    mut ordered: MessageWriter<WindowEvent>,
-    mut keys: MessageWriter<KeyboardInput>,
-    mut buttons: MessageWriter<MouseButtonInput>,
-    mut pointers: MessageWriter<CursorMoved>,
-    mut wheels: MessageWriter<MouseWheel>,
+    mut focus: MessageReader<WindowFocused>,
+    mut window: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut focus_lost: ResMut<Messages<KeyboardFocusLost>>,
     mut was_driven: Local<bool>,
 ) {
-    let Ok((entity, mut window, mut cursor)) = window.single_mut() else {
+    let Ok((mut window, mut cursor)) = window.single_mut() else {
         return;
     };
-    let mut focus_cursor = std::mem::take(&mut driver.focus_cursor);
-    if let Some(event) = focus_cursor.read(&focus).last() {
+    if let Some(event) = focus.read().last() {
         driver.real_focus = Some(event.focused);
     }
-    driver.focus_cursor = focus_cursor;
     let driving = driven.is_some();
     if driving {
         // OS focus loss would release every cached key, including the ones the controller holds.
@@ -246,6 +291,20 @@ fn inject(
         client_shell::physical_input::release_cursor(&mut cursor);
     }
     *was_driven = driving;
+}
+
+/// Publishes synthetic input to the same ordered stream as native events.
+fn inject(
+    mut driver: ResMut<Driver>,
+    mut isolation: Option<ResMut<super::cursor_isolation::Isolation>>,
+    window: Query<(Entity, &Window), With<PrimaryWindow>>,
+    presentation: Option<Res<client_shell::ui_resources::UiPresentationResource>>,
+    mut native: Local<MessageCursor<WindowEvent>>,
+    mut ordered: ResMut<Messages<WindowEvent>>,
+) {
+    let Ok((entity, window)) = window.single() else {
+        return;
+    };
     let expired: Vec<_> = driver
         .held
         .iter()
@@ -255,104 +314,84 @@ fn inject(
     for physical in expired {
         driver.release(physical);
     }
+    if let Some(isolation) = isolation.as_deref_mut()
+        && driver
+            .events
+            .iter()
+            .any(|event| matches!(event, InputEvent::Pointer(_)))
+    {
+        isolation.before_pointer(entity, window, native.read(&ordered));
+    }
     while let Some(event) = driver.events.pop_front() {
         match event {
             InputEvent::Pointer(pointer) => {
                 let position = Vec2::new(pointer.x, pointer.y);
-                let delta = window.cursor_position().map(|previous| position - previous);
-                super::cursor_isolation::position_pointer(
-                    &mut window,
-                    isolation.as_deref_mut(),
-                    true,
-                    position,
-                );
-                emit(
-                    CursorMoved {
-                        window: entity,
-                        position,
-                        delta,
-                    },
-                    &mut pointers,
-                    &mut ordered,
-                );
+                let id = ordered.write(WindowEvent::CursorMoved(RawCursorMoved {
+                    window: entity,
+                    physical_position: position.as_dvec2() * f64::from(window.scale_factor()),
+                }));
+                if let Some(isolation) = isolation.as_deref_mut() {
+                    isolation.record_move(id.id, position);
+                }
             }
             InputEvent::Wheel(wheel) => {
-                emit(
-                    MouseWheel {
-                        unit: match wheel.unit {
-                            WheelUnit::Line => MouseScrollUnit::Line,
-                            WheelUnit::Pixel => MouseScrollUnit::Pixel,
-                        },
-                        x: wheel.x,
-                        y: wheel.y,
-                        window: entity,
-                        phase: bevy::input::touch::TouchPhase::Moved,
+                ordered.write(WindowEvent::MouseWheel(MouseWheel {
+                    unit: match wheel.unit {
+                        WheelUnit::Line => MouseScrollUnit::Line,
+                        WheelUnit::Pixel => MouseScrollUnit::Pixel,
                     },
-                    &mut wheels,
-                    &mut ordered,
-                );
+                    x: wheel.x,
+                    y: wheel.y,
+                    window: entity,
+                    phase: bevy::input::touch::TouchPhase::Moved,
+                }));
             }
             InputEvent::Button(Physical::Key(key_code), state) => {
-                emit(
-                    KeyboardInput {
-                        key_code,
-                        logical_key: Key::Unidentified(NativeKey::Unidentified),
-                        state,
-                        text: None,
-                        repeat: false,
-                        window: entity,
-                    },
-                    &mut keys,
-                    &mut ordered,
-                );
+                ordered.write(WindowEvent::KeyboardInput(KeyboardInput {
+                    key_code,
+                    logical_key: Key::Unidentified(NativeKey::Unidentified),
+                    state,
+                    text: None,
+                    repeat: false,
+                    window: entity,
+                }));
             }
             InputEvent::Button(Physical::Mouse(button), state) => {
-                emit(
-                    MouseButtonInput {
-                        button,
-                        state,
-                        window: entity,
-                    },
-                    &mut buttons,
-                    &mut ordered,
-                );
+                ordered.write(WindowEvent::MouseButtonInput(MouseButtonInput {
+                    button,
+                    state,
+                    window: entity,
+                }));
             }
         }
     }
     while let Some(text) = driver.text.pop_front() {
-        // Native fields accept explicit text commits; other editors retain their keyboard mirror.
-        ordered.write(WindowEvent::Ime(Ime::Commit {
-            window: entity,
-            value: text.clone(),
-        }));
-        emit(
-            KeyboardInput {
-                key_code: KeyCode::Unidentified(NativeKeyCode::Unidentified),
-                logical_key: Key::Character(text.clone().into()),
-                state: ButtonState::Pressed,
-                text: Some(text.into()),
-                repeat: false,
+        // Native panel fields reject unidentified keys. Menu fields accept both streams.
+        if presentation
+            .as_ref()
+            .is_some_and(|ui| ui.mod_ui().mod_panel_field_focused())
+        {
+            ordered.write(WindowEvent::Ime(Ime::Commit {
                 window: entity,
-            },
-            &mut keys,
-            &mut ordered,
-        );
+                value: text,
+            }));
+            continue;
+        }
+        ordered.write(WindowEvent::KeyboardInput(KeyboardInput {
+            key_code: KeyCode::Unidentified(NativeKeyCode::Unidentified),
+            logical_key: Key::Character(text.clone().into()),
+            state: ButtonState::Pressed,
+            text: Some(text.into()),
+            repeat: false,
+            window: entity,
+        }));
     }
+    native.clear(&ordered);
     for (_, frames) in &mut driver.held {
         if let Some(frames) = frames {
             *frames = frames.saturating_sub(1);
         }
     }
-}
-
-/// Publishes the typed view and ordered view of one synthetic backend event exactly once.
-fn emit<T: Message + Clone + Into<WindowEvent>>(
-    event: T,
-    typed: &mut MessageWriter<T>,
-    ordered: &mut MessageWriter<WindowEvent>,
-) {
-    typed.write(event.clone());
-    ordered.write(event.into());
 }
 
 /// Bedrock yaw and pitch of the player's view, in degrees.
@@ -364,6 +403,12 @@ pub(super) fn view_angles(view: &LocalViewPose) -> [f32; 2] {
     ]
 }
 
+/// Limits a Bedrock pitch in degrees as mouse look does.
+fn clamp_pitch(pitch: f32) -> f32 {
+    let limit = PITCH_LIMIT.to_degrees();
+    pitch.clamp(-limit, limit)
+}
+
 /// Turns the player's own view, as mouse look would, so movement and the server follow it.
 fn apply_look(mut driver: ResMut<Driver>, mut view: ResMut<LocalViewPose>) {
     if let Some(look) = driver.look.take() {
@@ -373,11 +418,7 @@ fn apply_look(mut driver: ResMut<Driver>, mut view: ResMut<LocalViewPose>) {
         } else {
             [look.yaw, look.pitch]
         };
-        let limit = PITCH_LIMIT.to_degrees();
-        let to = [
-            from[0] + yaw_difference(from[0], to[0]),
-            to[1].clamp(-limit, limit),
-        ];
+        let to = [from[0] + yaw_difference(from[0], to[0]), clamp_pitch(to[1])];
         driver.tween = Some(LookTween {
             from,
             to,
@@ -405,33 +446,99 @@ fn apply_look(mut driver: ResMut<Driver>, mut view: ResMut<LocalViewPose>) {
 #[cfg(test)]
 mod tests {
     use bevy::{
+        ecs::system::RunSystemOnce,
         input::{InputPlugin, keyboard::KeyboardFocusLost},
         prelude::*,
-        window::{CursorMoved, CursorOptions, Ime, PrimaryWindow, WindowEvent, WindowFocused},
+        window::{CursorOptions, Ime, PrimaryWindow, WindowEvent},
     };
 
-    use super::{Driver, Physical, apply, inject};
+    use super::{
+        Driver, LocalViewPose, Look, LookAt, PITCH_LIMIT, Physical, apply, apply_look,
+        configure_events, look_at, view_angles, yaw_difference,
+    };
     use client_state::DrivenInput;
+
+    /// A world whose player looks north from `eye`.
+    fn look_world(eye: Vec3) -> World {
+        let mut world = World::new();
+        world.init_resource::<Driver>();
+        world.insert_resource(LocalViewPose::new(eye, Quat::IDENTITY));
+        world
+    }
+
+    /// Runs the queued look and asserts the Bedrock angles the view ends on.
+    fn assert_view_turns_to(world: &mut World, [yaw, pitch]: [f32; 2]) {
+        world.run_system_once(apply_look).unwrap();
+        let view = view_angles(world.resource::<LocalViewPose>());
+        assert!(yaw_difference(yaw, view[0]).abs() < 0.05, "{view:?}");
+        assert!((pitch - view[1]).abs() < 0.05, "{view:?}");
+    }
+
+    #[test]
+    fn look_at_reports_the_angles_the_view_turns_to() {
+        let eye = Vec3::new(10.0, 64.0, -5.0);
+        let limit = PITCH_LIMIT.to_degrees();
+        for (offset, angles) in [
+            (Vec3::new(-8.0, -8.0, 0.0), [90.0, 45.0]),
+            (Vec3::new(0.0, 8.0, 8.0), [0.0, -45.0]),
+            (Vec3::new(0.0, -8.0, 0.0), [0.0, limit]),
+            (Vec3::new(0.0, 8.0, 0.0), [0.0, -limit]),
+        ] {
+            let mut world = look_world(eye);
+            let aim = LookAt {
+                unique_id: None,
+                position: Some((eye + offset).to_array()),
+                frames: 0,
+            };
+            let reply = look_at(&mut world, &aim).unwrap();
+            let reported = &reply["view_angles_bedrock_degrees"];
+            let reported = ["yaw", "pitch"].map(|axis| reported[axis].as_f64().unwrap() as f32);
+            assert!((reported[1] - angles[1]).abs() < 0.001, "{reported:?}");
+            assert_view_turns_to(&mut world, angles);
+            assert_view_turns_to(&mut world, reported);
+        }
+    }
+
+    #[test]
+    fn raw_look_stops_at_the_player_pitch_limit() {
+        let limit = PITCH_LIMIT.to_degrees();
+        for (pitch, expected) in [(120.0, limit), (-120.0, -limit), (60.0, 60.0)] {
+            let mut world = look_world(Vec3::ZERO);
+            let command = super::InputCommand {
+                look: Some(Look {
+                    yaw: 90.0,
+                    pitch,
+                    relative: false,
+                    frames: 0,
+                }),
+                ..default()
+            };
+            apply(&mut world, &command).unwrap();
+            assert_view_turns_to(&mut world, [90.0, expected]);
+        }
+    }
 
     #[test]
     fn driven_input_releases_cursor_once_without_native_windowing() {
         #[derive(Resource, Default)]
         struct CursorWrites(usize);
         let mut app = App::new();
-        app.add_plugins(InputPlugin)
-            .add_message::<WindowFocused>()
-            .add_message::<CursorMoved>()
-            .add_message::<WindowEvent>()
-            .init_resource::<Driver>()
-            .init_resource::<DrivenInput>()
-            .init_resource::<CursorWrites>()
-            .add_systems(PreUpdate, inject.before(bevy::input::InputSystems))
-            .add_systems(
-                PostUpdate,
-                |cursors: Query<(), Changed<CursorOptions>>, mut writes: ResMut<CursorWrites>| {
-                    writes.0 += cursors.iter().count();
-                },
-            );
+        configure_events(&mut app);
+        app.add_plugins((
+            InputPlugin,
+            WindowPlugin {
+                primary_window: None,
+                ..default()
+            },
+        ))
+        .init_resource::<DrivenInput>()
+        .init_resource::<CursorWrites>()
+        .add_systems(
+            PostUpdate,
+            |cursors: Query<(), Changed<CursorOptions>>, mut writes: ResMut<CursorWrites>| {
+                writes.0 += cursors.iter().count();
+            },
+        );
         let window = app
             .world_mut()
             .spawn((
@@ -496,13 +603,15 @@ mod tests {
     #[test]
     fn pointer_and_text_reach_the_window_and_keyboard_messages() {
         let mut app = App::new();
-        app.add_plugins(InputPlugin)
-            .add_message::<WindowFocused>()
-            .add_message::<CursorMoved>()
-            .add_message::<WindowEvent>()
-            .init_resource::<Driver>()
-            .init_resource::<DrivenInput>()
-            .add_systems(PreUpdate, inject.before(bevy::input::InputSystems));
+        configure_events(&mut app);
+        app.add_plugins((
+            InputPlugin,
+            WindowPlugin {
+                primary_window: None,
+                ..default()
+            },
+        ))
+        .init_resource::<DrivenInput>();
         let entity = app
             .world_mut()
             .spawn((Window::default(), CursorOptions::default(), PrimaryWindow))
@@ -530,9 +639,7 @@ mod tests {
             .filter_map(|event| event.text.as_deref())
             .collect();
         assert_eq!(typed, ["azalea"]);
-        let ordered = app.world().resource::<Messages<WindowEvent>>();
-        assert!(ordered.get_cursor().read(ordered).any(|event|
-            matches!(event, WindowEvent::Ime(Ime::Commit { window, value }) if *window == entity && value == "azalea")));
+        assert!(app.world().resource::<Messages<Ime>>().is_empty());
 
         app.update();
         assert!(app.world().resource::<Driver>().text.is_empty());
@@ -541,13 +648,15 @@ mod tests {
     #[test]
     fn real_focus_loss_keeps_driven_keys_held() {
         let mut app = App::new();
-        app.add_plugins(InputPlugin)
-            .add_message::<WindowFocused>()
-            .add_message::<CursorMoved>()
-            .add_message::<WindowEvent>()
-            .init_resource::<Driver>()
-            .init_resource::<DrivenInput>()
-            .add_systems(PreUpdate, inject.before(bevy::input::InputSystems));
+        configure_events(&mut app);
+        app.add_plugins((
+            InputPlugin,
+            WindowPlugin {
+                primary_window: None,
+                ..default()
+            },
+        ))
+        .init_resource::<DrivenInput>();
         app.world_mut()
             .spawn((Window::default(), CursorOptions::default(), PrimaryWindow));
         app.world_mut()
@@ -559,7 +668,8 @@ mod tests {
                 .resource::<ButtonInput<KeyCode>>()
                 .pressed(KeyCode::KeyW)
         );
-        app.world_mut().write_message(KeyboardFocusLost);
+        app.world_mut()
+            .write_message(WindowEvent::KeyboardFocusLost(KeyboardFocusLost));
         app.update();
         assert!(
             app.world()
@@ -573,12 +683,14 @@ mod tests {
         use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
         use developer_control::protocol::{InputCommand, Pointer, Wheel, WheelUnit};
         let mut app = App::new();
-        app.add_plugins(InputPlugin)
-            .add_message::<WindowFocused>()
-            .add_message::<CursorMoved>()
-            .add_message::<WindowEvent>()
-            .init_resource::<Driver>()
-            .add_systems(PreUpdate, inject.before(bevy::input::InputSystems));
+        configure_events(&mut app);
+        app.add_plugins((
+            InputPlugin,
+            WindowPlugin {
+                primary_window: None,
+                ..default()
+            },
+        ));
         let entity = app
             .world_mut()
             .spawn((Window::default(), CursorOptions::default(), PrimaryWindow))

@@ -36,6 +36,7 @@ pub(crate) struct MolangVariables {
     random_draws: u64,
     publication_random: Option<(u64, u64)>,
     capture_writes: bool,
+    revision: u64,
 }
 
 impl Clone for MolangVariables {
@@ -74,6 +75,11 @@ impl MolangVariables {
     pub(crate) fn reset(&mut self, seed: u64) {
         self.buffers.clear();
         self.restore_random(seed | 1);
+    }
+
+    /// Changes with every variable write and random draw; temporaries don't count.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Returns the random state used to validate an observed scratch evaluation.
@@ -169,19 +175,12 @@ impl MolangVariables {
     /// string slot. Returns whether the slot was unassigned before; `None` when out of range.
     fn put(&mut self, place: Place, value: Option<MolangValue>) -> Option<bool> {
         let old = self.slot(place)?;
-        if self
-            .frame
-            .as_ref()
-            .is_some_and(|frame| frame.undo.is_some())
+        if let Place::Variable(slot) = place
+            && let Some(frame) = self.frame.as_mut()
+            && frame.first_write(slot)
         {
             let value = self.load(old);
-            self.frame
-                .as_mut()
-                .unwrap()
-                .undo
-                .as_mut()
-                .unwrap()
-                .push((place, value));
+            self.frame.as_mut().unwrap().undo.push((place, value));
         }
         #[cfg(test)]
         super::selection_work::record(|work| work.assigned += 1);
@@ -197,6 +196,9 @@ impl MolangVariables {
             self.release_string(index);
         }
         *self.slot_mut(place)? = new;
+        if matches!(place, Place::Variable(_)) {
+            self.revision = self.revision.wrapping_add(1);
+        }
         if !matches!(new, Slot::Unset) {
             let slot = match place {
                 Place::Variable(slot) => slot,
@@ -249,15 +251,13 @@ impl MolangVariables {
 
     /// Every assigned variable as `(slot, value)`, in slot order.
     pub(super) fn assigned_variables(&self) -> impl Iterator<Item = (usize, MolangValue)> + '_ {
-        self.buffers
-            .values
-            .iter()
-            .enumerate()
+        storage::indices(&self.buffers.assigned)
+            .take_while(|&slot| slot < self.buffers.values.len())
             .inspect(|_| {
                 #[cfg(test)]
                 super::selection_work::record(|work| work.inherited += 1);
             })
-            .filter_map(|(slot, value)| Some((slot, self.load(*value)?)))
+            .filter_map(|slot| Some((slot, self.variable(slot)?)))
     }
 
     /// Assigns variable `slot` without recording an authored write; out of range is ignored.
@@ -267,9 +267,15 @@ impl MolangVariables {
 
     /// Nested recording preserves the enclosing authored-write bitmap.
     pub(crate) fn begin_effects(&mut self) -> EffectsCapture {
+        self.begin_effects_in(Vec::new())
+    }
+
+    /// Swaps in a recycled bitmap while the enclosing capture is suspended.
+    pub(super) fn begin_effects_in(&mut self, mut spare: Vec<u64>) -> EffectsCapture {
+        spare.clear();
         let capture = EffectsCapture {
             enabled: self.capture_writes,
-            writes: std::mem::take(&mut self.buffers.writes),
+            writes: std::mem::replace(&mut self.buffers.writes, spare),
             random_draws: self.random_draws,
             random: self.random,
         };
@@ -279,12 +285,21 @@ impl MolangVariables {
 
     /// Completed events restore their enclosing capture after retaining their effects.
     pub(crate) fn finish_effects(&mut self, capture: EffectsCapture) -> MolangEffects {
-        let mut effects = MolangEffects {
-            random_draws: self.random_draws.wrapping_sub(capture.random_draws),
-            random_start: capture.random,
-            random_end: self.random,
-            ..Default::default()
-        };
+        let mut effects = MolangEffects::default();
+        self.finish_effects_in(capture, &mut effects);
+        effects
+    }
+
+    /// Replaces the previous effects and returns the inner capture's bitmap for reuse.
+    pub(super) fn finish_effects_in(
+        &mut self,
+        capture: EffectsCapture,
+        effects: &mut MolangEffects,
+    ) -> Vec<u64> {
+        effects.random_draws = self.random_draws.wrapping_sub(capture.random_draws);
+        effects.random_start = capture.random;
+        effects.random_end = self.random;
+        effects.writes.clear();
         for (word, &bits) in self.buffers.writes.iter().enumerate() {
             let mut bits = bits;
             while bits != 0 {
@@ -306,9 +321,8 @@ impl MolangVariables {
                 *target |= bits;
             }
         }
-        self.buffers.writes = writes;
         self.capture_writes = capture.enabled;
-        effects
+        std::mem::replace(&mut self.buffers.writes, writes)
     }
 
     /// Records authored assignments after endpoint pre-animation without copying frozen inputs.
@@ -477,6 +491,15 @@ impl MolangVariables {
         }
     }
 
+    /// Takes every variable `world`'s scripts wrote, changed or not, leaving temporaries, other
+    /// values and the random stream alone.
+    pub(crate) fn import_script_writes(&mut self, world: &Self) {
+        let variables = world.buffers.values.len();
+        for slot in storage::indices(&world.buffers.writes).take_while(|&slot| slot < variables) {
+            self.put(Place::Variable(slot), world.variable(slot));
+        }
+    }
+
     /// Unassigns every temporary; only slots assigned since the last clear are visited.
     pub(crate) fn clear_temporaries(&mut self) {
         #[cfg(test)]
@@ -506,6 +529,7 @@ impl MolangVariables {
 
     /// Effects consume draws after the receiving prefix, preserving its conditional random work.
     pub(super) fn advance_random(&mut self, start: u64, end: u64, draws: u64) {
+        self.revision = self.revision.wrapping_add(draws);
         if self.random == start {
             self.random = end;
             self.random_draws = self.random_draws.wrapping_add(draws);
@@ -524,6 +548,7 @@ impl MolangVariables {
         state ^= state << 17;
         self.random = state;
         self.random_draws = self.random_draws.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
         (state >> 40) as f32 / (1_u64 << 24) as f32
     }
 }

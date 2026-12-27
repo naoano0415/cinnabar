@@ -1,13 +1,14 @@
 //! Provisions one join: mod consent, a core serving its endpoint, then the network login.
 
 use super::{
-    BlobCache, JoinAttempt, JoinStage, SessionController, SessionResources,
+    BlobCache, JoinAttempt, JoinStage, LOCAL_IDENTITY, SessionController, SessionResources,
     address::login_server_address,
     slot::{Destination, SessionSlot, remote_identity},
 };
 use crate::{game_session::EndCause, runtime::network::session::NetworkConfig};
 use bevy::prelude::Commands;
 use bridge::CORE_START_TIMEOUT;
+use client_session::connection::core_target;
 use client_shell::{menu::MenuRuntime, presence_target::presence_target};
 use client_state::JoinIntent;
 use launcher::menu::settings_options::SettingId;
@@ -34,6 +35,7 @@ impl SessionController {
         &mut self,
         menu: &MenuRuntime,
         address: &str,
+        requires_server_trust: bool,
         auth_cache: Option<&Path>,
         generation: u64,
     ) -> Result<(JoinStage, SessionTrust), String> {
@@ -51,7 +53,7 @@ impl SessionController {
         let child = spawn_core_for_address(
             menu.layout(),
             &socket_dir,
-            address,
+            &core_target(address, requires_server_trust),
             auth_cache,
             // Upstream advertisement and downstream login share this captured cache mode.
             self.blob_cache.enables_upstream_client_cache(),
@@ -90,7 +92,7 @@ pub(super) fn attempt_connect(
     bridge::join_profile::JoinProfile::current().mark("session_controller");
     let address = intent.address.as_str();
     let local_world = intent.local_world;
-    menu.remember_retry_target(address, intent.auth_cache.as_deref(), local_world);
+    menu.remember_retry_target(&intent);
     // A replacement owns no route back into the old session, even when
     // provisioning the new endpoint fails before the connecting screen opens.
     menu.show_home();
@@ -111,7 +113,7 @@ pub(super) fn attempt_connect(
         presence.max_players = menu.destination_max_players(address);
     }
     let identity = if let Some(id) = menu.local_world_identity().filter(|_| local_world) {
-        format!("local:{id}")
+        format!("{LOCAL_IDENTITY}{id}")
     } else {
         remote_identity(address)
     };
@@ -133,12 +135,13 @@ fn provision_join(menu: &mut MenuRuntime, session: &mut SessionResources<'_, '_>
     let JoinIntent {
         address,
         auth_cache,
+        requires_server_trust,
         local_world,
     } = intent;
     let generation = session.controller.generation;
     let launcher = session.launcher.as_deref().and_then(|slot| {
         slot.begin_join(
-            &address,
+            &core_target(&address, requires_server_trust),
             local_world,
             auth_cache.is_some(),
             menu.is_launcher(),
@@ -156,7 +159,13 @@ fn provision_join(menu: &mut MenuRuntime, session: &mut SessionResources<'_, '_>
             controller.fail_join(menu, format!("Could not open {address}: no launcher core"));
             return;
         }
-        None => match controller.start_core(menu, &address, auth_cache.as_deref(), generation) {
+        None => match controller.start_core(
+            menu,
+            &address,
+            requires_server_trust,
+            auth_cache.as_deref(),
+            generation,
+        ) {
             Ok((stage, trust)) => (stage, Some(trust)),
             Err(message) => {
                 controller.fail_join(menu, message);
@@ -168,6 +177,7 @@ fn provision_join(menu: &mut MenuRuntime, session: &mut SessionResources<'_, '_>
         generation,
         address,
         auth_cache,
+        requires_server_trust,
         local_world,
         stage,
     };
@@ -249,6 +259,7 @@ pub(super) fn poll_join(
             match controller.start_core(
                 menu,
                 &attempt.address,
+                attempt.requires_server_trust,
                 attempt.auth_cache.as_deref(),
                 attempt.generation,
             ) {
@@ -280,7 +291,7 @@ pub(super) fn poll_join(
                 session.packet_mods.as_ref().and_then(|mods| {
                     mods.session_relay(controller.blob_cache.enables_upstream_client_cache())
                 }),
-                crate::runtime::network::session_registries::RegistryBase::new(
+                client_packs::session_registries::RegistryBase::new(
                     &session.state.client_world.runtime_assets,
                     session
                         .collisions
@@ -315,6 +326,7 @@ fn login_settings(
     menu: &MenuRuntime,
     input: Option<&client_state::SemanticInputSnapshot>,
 ) -> protocol::LoginSettings {
+    let physical_memory_bytes = launcher_host::memory::physical_bytes();
     protocol::LoginSettings {
         server_address: String::new(),
         language_code: pack_runtime::pack_language::active_language_code(),
@@ -324,10 +336,11 @@ fn login_settings(
                 gameplay::mining::protocol_input_mode(snapshot.input_mode)
             }),
         gui_scale_offset: menu.gui_scale_offset(),
-        memory_tier: protocol::login_memory_tier(launcher_host::memory::physical_bytes()),
+        memory_tier: protocol::login_memory_tier(physical_memory_bytes),
         graphics_mode: u8::from(menu.settings_snapshot().0.value(SettingId::GraphicsMode) != 0),
         filter_profanity: menu.settings_snapshot().0.value(SettingId::FilterProfanity) != 0,
         view_distance_chunks: menu.settings_snapshot().0.value(SettingId::RenderDistance) as u8,
+        device_view_distance_chunks: ui::device_view_distance_chunks(physical_memory_bytes),
         resource_pack_cache_dir: Some(menu.layout().resource_pack_cache_dir()),
     }
 }
@@ -346,10 +359,10 @@ fn start_network(
     login_settings: protocol::LoginSettings,
     client_random_id: protocol::ClientRandomId,
     actor_artwork: Option<&render_model::ActorArtworkPages>,
-    ui_catalog: Option<&crate::runtime::network::PackUiCatalog>,
+    ui_catalog: Option<&client_packs::resource_packs::ui_catalog::PackUiCatalog>,
     pack_reload: Option<&crate::runtime::network::PackReload>,
     packet_relay: Option<std::sync::Arc<dyn protocol::PacketRelay>>,
-    registry_base: crate::runtime::network::session_registries::RegistryBase,
+    registry_base: client_packs::session_registries::RegistryBase,
 ) -> Result<(), String> {
     bridge::join_profile::JoinProfile::current().mark("core_ready");
     let replacement = crate::runtime::network::session::spawn_network(
@@ -437,6 +450,10 @@ mod tests {
         let settings = login_settings(&menu, None);
         assert_eq!(settings.gui_scale_offset, -1);
         assert_eq!(settings.input_mode, protocol::PlayerInputMode::Mouse);
+        assert_eq!(
+            settings.device_view_distance_chunks,
+            ui::device_view_distance_chunks(launcher_host::memory::physical_bytes())
+        );
     }
 
     #[test]

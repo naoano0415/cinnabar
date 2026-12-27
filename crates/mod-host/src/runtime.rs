@@ -1,9 +1,10 @@
 mod action_filter;
+mod environment_host;
 mod handlers;
 pub(crate) mod input_bindings;
 pub(super) mod input_host;
 pub(crate) mod legacy_input;
-mod observations;
+pub(crate) mod observations;
 mod output_lifecycle;
 mod presentation;
 mod recovery;
@@ -55,9 +56,10 @@ mod controls;
 mod drawing;
 #[cfg(test)]
 mod drawing_tests;
-mod exports;
+pub(crate) mod exports;
 #[path = "facts_host.rs"]
 mod facts_host;
+mod files_host;
 #[path = "gameplay.rs"]
 mod gameplay;
 #[path = "hud.rs"]
@@ -69,6 +71,7 @@ mod item_use;
 mod loading;
 #[path = "masks.rs"]
 mod masks;
+mod packet_link;
 mod permissions;
 pub(crate) mod player_mod;
 #[path = "player_state.rs"]
@@ -99,6 +102,7 @@ pub(crate) struct State {
     hud: hud::HudState,
     presentation: presentation_host::PresentationState,
     facts: facts_host::FactsState,
+    files: files_host::FilesState,
     pending: Option<String>,
     writes: u32,
     pub(crate) grants: ModGrants,
@@ -109,9 +113,6 @@ pub(crate) struct State {
     camera_writes: u32,
     pending_camera: Option<CameraDelta>,
     camera_delta: Option<CameraDelta>,
-    packet_delay_ms: u32,
-    pending_packet_delay: Option<u32>,
-    packet_delay_writes: u32,
     /// Client facts delivered before this frame's callback and dropped after it.
     gameplay_facts: crate::GameplayFacts,
     controls: controls::ControlState,
@@ -122,12 +123,12 @@ pub(crate) struct State {
     pub(crate) render: render::RenderState,
     drawing_policy: Option<mod_api::drawing::DrawingSession>,
     presentation_epoch: Option<u64>,
-    pub(crate) asset_files: std::collections::BTreeMap<String, Vec<u8>>,
-    declared: Declared,
+    pub(crate) asset_files: Arc<std::collections::BTreeMap<String, Vec<u8>>>,
+    declared: Arc<Declared>,
     server_policy: Arc<crate::ServerPolicy>,
-    layout: Option<HostLayout>,
+    layout: Option<Arc<HostLayout>>,
     session: Arc<SessionData>,
-    screens: ModScreens,
+    screens: Arc<ModScreens>,
     /// This callback's screen transaction, reused across writes and committed on return.
     pending_screens: Option<player_mod::ScreenTransaction>,
     /// Host calls and screen output bytes of the running callback.
@@ -136,7 +137,9 @@ pub(crate) struct State {
     inventory: inventory::InventoryRequests,
     events: player_mod::EventContext,
     touch: touch::TouchState,
+    imports_clock: bool,
     clock: Option<cinnabar::extension::clock::LocalTime>,
+    packet_link: crate::packet_mod::FrameEnd,
 }
 
 impl State {
@@ -157,6 +160,7 @@ impl State {
             hud: hud::HudState::default(),
             presentation: Default::default(),
             facts: Default::default(),
+            files: Default::default(),
             pending: None,
             writes: 0,
             grants,
@@ -167,9 +171,6 @@ impl State {
             camera_writes: 0,
             pending_camera: None,
             camera_delta: None,
-            packet_delay_ms: 0,
-            pending_packet_delay: None,
-            packet_delay_writes: 0,
             gameplay_facts: Default::default(),
             controls: controls::ControlState::new(settings),
             world: gameplay::WorldState::default(),
@@ -180,18 +181,20 @@ impl State {
             drawing_policy: None,
             presentation_epoch: None,
             asset_files: Default::default(),
-            declared,
+            declared: Arc::new(declared),
             server_policy: Arc::default(),
             layout: None,
             session: Arc::default(),
-            screens: ModScreens::default(),
+            screens: Arc::default(),
             pending_screens: None,
             calls: 0,
             output: 0,
             inventory: Default::default(),
             events: Default::default(),
             touch: Default::default(),
+            imports_clock: false,
             clock: None,
+            packet_link: Default::default(),
         }
     }
 }
@@ -249,46 +252,12 @@ impl cinnabar::extension::hud::Host for State {
     }
 }
 
-impl cinnabar::extension::environment::Host for State {
-    /// Stages presentation weather under the same authority and budget as visual time.
-    fn set_weather_override(
-        &mut self,
-        value: Option<cinnabar::extension::environment::Weather>,
-    ) -> Result<Result<(), String>> {
-        self.environment.write()?;
-        if self.exclusive.environment {
-            return Ok(Err(self.exclusive.refuse()));
-        }
-        if !self.grants.environment {
-            return Ok(Err("environment capability denied".into()));
-        }
-        self.environment.pending_weather = Some(value);
-        Ok(Ok(()))
-    }
-
-    fn set_fullbright(&mut self, enabled: bool) -> Result<Result<(), String>> {
-        self.environment.write()?;
-        if !self.grants.fullbright {
-            return Ok(Err("fullbright capability denied".into()));
-        }
-        self.environment.pending_fullbright = Some(enabled);
-        Ok(Ok(()))
-    }
-
-    /// Stages a fixed visual clock only with explicit authority and a valid tick.
-    fn set_time_override(&mut self, ticks: Option<u32>) -> Result<Result<(), String>> {
-        self.environment.write()?;
-        if self.exclusive.environment {
-            return Ok(Err(self.exclusive.refuse()));
-        }
-        if !self.grants.environment {
-            return Ok(Err("environment capability denied".into()));
-        }
-        if ticks.is_some_and(|tick| tick >= mod_api::BEDROCK_DAY_TICKS) {
-            return Ok(Err("time override must be within one Bedrock day".into()));
-        }
-        self.environment.pending_time = Some(ticks);
-        Ok(Ok(()))
+/// Captures the timestamp and its corresponding local offset together.
+fn local_time() -> cinnabar::extension::clock::LocalTime {
+    let now = chrono::Local::now();
+    cinnabar::extension::clock::LocalTime {
+        unix_ms: u64::try_from(now.timestamp_millis()).unwrap_or(0),
+        utc_offset_seconds: now.offset().local_minus_utc(),
     }
 }
 
@@ -298,13 +267,7 @@ impl cinnabar::extension::clock::Host for State {
         if !self.grants.clock {
             return Ok(Err("clock capability denied".into()));
         }
-        let time = self.clock.get_or_insert_with(|| {
-            let now = chrono::Local::now();
-            cinnabar::extension::clock::LocalTime {
-                unix_ms: u64::try_from(now.timestamp_millis()).unwrap_or(0),
-                utc_offset_seconds: now.offset().local_minus_utc(),
-            }
-        });
+        let time = self.clock.get_or_insert_with(local_time);
         Ok(Ok(*time))
     }
 }
@@ -322,7 +285,7 @@ enum InstanceStatus {
 }
 
 pub(super) struct Instance {
-    store: Store<State>,
+    store: suspension::InstanceStore,
     pre: wasmtime::component::InstancePre<State>,
     exports: exports::Exports,
     status: InstanceStatus,
@@ -332,6 +295,8 @@ pub(super) struct Instance {
     frame_owner: crate::FrameOwner,
     filter_identity: u64,
     consecutive_frame_overruns: u32,
+    /// Why an event handler stopped this component, until a frame reports it.
+    handler_error: Option<String>,
     world_entry: world_entry::WorldEntry,
     continuation: Option<suspension::Continuation>,
     ui_generation: u64,
@@ -351,8 +316,6 @@ impl Instance {
         state.motion.begin_frame();
         state.pending_camera = None;
         state.camera_delta = None;
-        state.pending_packet_delay = None;
-        state.packet_delay_writes = 0;
         state.environment.begin_frame();
         state.controls.begin_frame();
         state.render.begin_frame();
@@ -541,18 +504,19 @@ impl Instance {
             self.world_entry.consume();
         }
         let timing = self.callback_timing();
-        self.store.data_mut().begin_callback();
+        let guest = self.store.guest_mut();
+        guest.data_mut().begin_callback();
         if fuel == FRAME_FUEL && !self.exports.requires_synchronous_frames() {
             let epoch_yields = self
                 .callback_budget
                 .as_ref()
                 .is_none_or(|budget| budget.time.epoch_yields());
-            crate::execution::arm_resumable(&mut self.store, allowance, epoch_yields)?;
+            crate::execution::arm_resumable(guest, allowance, epoch_yields)?;
         } else {
-            crate::execution::arm(&mut self.store, allowance, fuel == LOAD_FUEL)?;
+            crate::execution::arm(guest, allowance, fuel == LOAD_FUEL)?;
         }
-        let called = call(&self.exports, &mut self.store);
-        self.last_fuel = allowance - self.store.get_fuel().unwrap_or(0).min(allowance);
+        let called = call(&self.exports, guest);
+        self.last_fuel = allowance - guest.get_fuel().unwrap_or(0).min(allowance);
         if fuel <= FRAME_FUEL
             && let Some(budget) = &self.callback_budget
         {
@@ -567,7 +531,7 @@ impl Instance {
             }
             return Err(self.callback_failure(fuel, error));
         }
-        publish(&mut self.store);
+        publish(guest);
         self.charge_callback_time(timing);
         if fuel == FRAME_FUEL {
             if let Some(budget) = &self.callback_budget {
@@ -661,6 +625,7 @@ impl Instance {
         state.label = None;
         state.hud.revoke();
         state.presentation = Default::default();
+        state.files.revoke();
         state.player_state.revoke();
         state.terrain = Default::default();
         state.environment.revoke();
@@ -673,11 +638,9 @@ impl Instance {
         state.world = gameplay::WorldState::default();
         state.camera_policy = camera::CameraPolicy::default();
         state.item_use_policy = item_use::ItemUsePolicy::default();
-        state.packet_delay_ms = 0;
-        state.pending_packet_delay = None;
         state.gameplay_facts = Default::default();
         state.pending_screens = None;
-        state.screens = ModScreens::default();
+        state.screens = Arc::default();
         state.inventory.revoke();
         state.touch.revoke();
     }
@@ -715,6 +678,11 @@ impl Instance {
             .flatten()
     }
 
+    /// Successful hand fields are merged independently of whole-camera ownership.
+    pub(super) fn camera_hand_motion(&self) -> Option<mod_api::native_camera::HandMotion> {
+        self.store.data().camera_policy.committed_hand_motion
+    }
+
     /// Consumes the committed cancellation once.
     pub(super) fn take_jump_cancel(&mut self) -> bool {
         std::mem::take(&mut self.store.data_mut().motion.jump_cancel)
@@ -732,6 +700,13 @@ impl Instance {
         }
     }
 
+    /// The column subscriptions, for the client to refresh before this frame's callback.
+    pub(super) fn column_subscriptions(
+        &mut self,
+    ) -> &mut [(crate::ColumnRequest, crate::terrain_columns::ColumnSample)] {
+        &mut self.store.data_mut().terrain.columns.committed
+    }
+
     pub(super) fn terrain_subscriptions(&self) -> usize {
         self.store.data().terrain.subscriptions.len()
     }
@@ -739,8 +714,8 @@ impl Instance {
         &mut self,
         index: usize,
         refresh: impl FnOnce(
-            &crate::TerrainQuery,
-            Option<&crate::TerrainRegion>,
+            &crate::TerrainRequest,
+            Option<&crate::TerrainSample>,
         ) -> crate::TerrainRefresh,
     ) {
         self.store.data_mut().terrain.refresh(index, refresh);
@@ -765,6 +740,11 @@ impl Instance {
         std::mem::take(&mut self.store.data_mut().world.cues)
     }
 
+    /// Leaves staged requests private until the frame commits.
+    pub(super) fn take_sounds(&mut self) -> Vec<crate::ModSound> {
+        std::mem::take(&mut self.store.data_mut().world.sounds)
+    }
+
     pub(super) fn take_camera_delta(&mut self) -> Option<CameraDelta> {
         let blocked = self.store.data().exclusive.camera;
         self.store
@@ -774,9 +754,6 @@ impl Instance {
             .filter(|_| !blocked)
     }
 
-    pub(super) fn packet_delay_ms(&self) -> u32 {
-        self.store.data().packet_delay_ms
-    }
     pub(super) fn fullbright(&self) -> bool {
         self.store.data().environment.fullbright
     }
@@ -821,18 +798,23 @@ impl Instance {
         self.store.data().presentation.output()
     }
 
+    /// The GUI scale of the last completed frame callback.
+    pub(super) fn gui_scale(&self) -> Option<f32> {
+        self.store.data().presentation.gui_scale()
+    }
+
     /// Consumes committed local-only system feedback once.
     pub(super) fn take_local_messages(&mut self) -> Vec<String> {
         std::mem::take(&mut self.store.data_mut().hud.local_messages)
     }
 
     pub(super) fn panel(&self) -> Option<&ui::mod_panel::Panel> {
-        self.store.data().controls.panel.as_ref()
+        self.store.data().controls.panel.as_deref()
     }
     /// Installs a validated local catalog outside guest callbacks.
     pub(super) fn set_panel_bundle(
         &mut self,
-        bundle: Arc<ui::mod_panel::PanelBundle>,
+        bundle: Arc<ui::mod_panel::ValidPanelBundle>,
     ) -> Result<()> {
         anyhow::ensure!(
             self.is_active() && self.store.data().grants.controls,
@@ -840,12 +822,12 @@ impl Instance {
         );
         self.ui_generation = self.ui_generation.wrapping_add(1);
         let controls = &mut self.store.data_mut().controls;
-        controls.panel = Some(bundle.panel.clone());
+        controls.panel = Some(Arc::new(bundle.panel.clone()));
         controls.bundle = Some(bundle);
         Ok(())
     }
     /// Keeps the local catalog available when a component reload creates a fresh instance.
-    pub(super) fn panel_bundle(&self) -> Option<Arc<ui::mod_panel::PanelBundle>> {
+    pub(super) fn panel_bundle(&self) -> Option<Arc<ui::mod_panel::ValidPanelBundle>> {
         self.store.data().controls.bundle.clone()
     }
     pub(super) fn panel_open_order(&self) -> u64 {
@@ -900,26 +882,29 @@ impl Instance {
     /// The open container screen's layout that `screen.layout` returns; none also closes the
     /// view, as closing the container returns from it.
     pub(super) fn set_layout(&mut self, layout: Option<HostLayout>) {
-        if self.store.data().layout != layout {
-            self.ui_generation = self.ui_generation.wrapping_add(1);
-        }
         let state = self.store.data_mut();
         if layout.is_none() && state.screens.view.is_some() {
-            state.screens.view = None;
-            state.screens.data.revision += 1;
+            let screens = Arc::make_mut(&mut state.screens);
+            screens.view = None;
+            screens.data.revision += 1;
         }
-        state.layout = layout;
+        if state.layout.as_deref() != layout.as_ref() {
+            self.ui_generation = self.ui_generation.wrapping_add(1);
+            state.layout = layout.map(Arc::new);
+        }
     }
 
     /// Closes the view without the guest, as Escape does; `true` when one was open.
     pub(super) fn close_view(&mut self) -> bool {
         let screens = &mut self.store.data_mut().screens;
-        let open = screens.view.take().is_some();
-        if open {
-            self.ui_generation = self.ui_generation.wrapping_add(1);
-            screens.data.revision += 1;
+        if screens.view.is_none() {
+            return false;
         }
-        open
+        self.ui_generation = self.ui_generation.wrapping_add(1);
+        let screens = Arc::make_mut(screens);
+        screens.view = None;
+        screens.data.revision += 1;
+        true
     }
 
     pub(super) fn view_open(&self) -> bool {
@@ -966,12 +951,18 @@ impl Instance {
 
     /// Installs the installation's food table that `facts.read-item` and `facts.read-foods`
     /// report.
-    pub(super) fn set_food_catalog(&mut self, food: Option<Arc<assets::RuntimeEquipmentCatalog>>) {
+    pub(super) fn set_food_catalog(&mut self, food: Option<&Arc<assets::RuntimeEquipmentCatalog>>) {
         self.store.data_mut().facts.set_food(food);
     }
 
+    /// Installs the effects `facts.read-invisible-effects` reports. A suspended callback keeps the
+    /// list it started with, and the next one reads the new list.
+    pub(super) fn set_invisible_effects(&mut self, effects: &[i32]) {
+        self.store.data_mut().facts.set_invisible_effects(effects);
+    }
+
     /// The installation's food table, which a replacement instance inherits.
-    pub(super) fn food_catalog(&self) -> Option<Arc<assets::RuntimeEquipmentCatalog>> {
+    pub(super) fn food_catalog(&self) -> Option<&Arc<assets::RuntimeEquipmentCatalog>> {
         self.store.data().facts.food()
     }
 }

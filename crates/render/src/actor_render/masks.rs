@@ -180,6 +180,7 @@ impl MaskTarget {
                 dimension: TextureDimension::D2,
                 format: FORMAT,
                 usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         };
@@ -196,6 +197,7 @@ impl MaskTarget {
                         dimension: TextureDimension::D2,
                         format: CORE_3D_DEPTH_FORMAT,
                         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                        texture_binding_view_dimension: None,
                         view_formats: &[],
                     }),
                 )
@@ -334,8 +336,7 @@ pub(crate) fn install_graph(world: &mut World) {
                     .in_set(MaskLabel)
                     .after(Core3dSystems::PostProcess)
                     .before(crate::mod_render::ModPassLabel)
-                    .before(crate::ui_render::UiOverlayLabel)
-                    .before(crate::ui_render::overlay::UiOverlayPostLabel),
+                    .before(crate::ui_render::UiOverlayLabel),
             );
         })
         .is_ok()
@@ -558,8 +559,7 @@ pub(crate) fn prepare(
             for span in spans.into_iter().flatten() {
                 let actor = ActorPipelineKey {
                     msaa: *msaa,
-                    hdr: false,
-                    enhanced: false,
+                    format: render_scene::SCENE_COLOR_FORMAT,
                     material: span.material,
                     raster: span.raster,
                 };
@@ -621,6 +621,48 @@ pub(crate) fn prepare(
     }
 }
 
+/// Only the last coverage pass publishes the union and retires its MSAA samples.
+fn coverage_ops(first: bool, resolve: bool) -> wgpu::Operations<wgpu::Color> {
+    wgpu::Operations {
+        load: if first {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        },
+        store: if resolve {
+            wgpu::StoreOp::Discard
+        } else {
+            wgpu::StoreOp::Store
+        },
+    }
+}
+
+/// Private depth prepasses never touch this attachment.
+fn coverage_attachment(
+    target: &MaskTarget,
+    index: usize,
+    count: usize,
+) -> RenderPassColorAttachment<'_> {
+    let resolve = index + 1 == count && target.texture.sample_count() > 1;
+    RenderPassColorAttachment {
+        view: &target.render_view,
+        depth_slice: None,
+        resolve_target: resolve.then_some(&target.view),
+        ops: coverage_ops(index == 0, resolve),
+    }
+}
+
+#[test]
+fn coverage_preserves_intermediate_samples_and_single_sample_output() {
+    for first in [true, false] {
+        for resolve in [true, false] {
+            let ops = coverage_ops(first, resolve);
+            assert_eq!(matches!(ops.load, wgpu::LoadOp::Clear(_)), first);
+            assert_eq!(ops.store == wgpu::StoreOp::Discard, resolve);
+        }
+    }
+}
+
 /// Clears even an empty or unavailable selection so a previous silhouette is never reused.
 fn draw(
     world: &World,
@@ -647,35 +689,33 @@ fn draw(
         if *owner_view != entity || !drawn.insert(target.view.id()) {
             continue;
         }
-        let attachments = [Some(RenderPassColorAttachment {
-            view: &target.render_view,
-            depth_slice: None,
-            resolve_target: (target.texture.sample_count() > 1).then_some(&target.view),
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                store: wgpu::StoreOp::Store,
-            },
-        })];
-        // Clear the union once; each actor's companion gets independent private depth.
-        drop(context.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("clear owner actor coverage"),
-            color_attachments: &attachments,
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        }));
-        if !target.ready || target.frame_generation != gpu.frame_generation {
-            continue;
-        }
-        let Some(viewport) = crate::render_bounds::camera_viewport(
+        let ready = target.ready && target.frame_generation == gpu.frame_generation;
+        let viewport = crate::render_bounds::camera_viewport(
             camera.viewport.as_ref(),
             resolution,
             crate::render_bounds::extent(&target.render_view),
-        ) else {
+        );
+        let Some(viewport) = viewport
+            .as_ref()
+            .filter(|_| ready && !target.draws.is_empty())
+        else {
+            let attachments = [Some(coverage_attachment(target, 0, 1))];
+            drop(context.begin_tracked_render_pass(RenderPassDescriptor {
+                label: Some("clear empty actor coverage"),
+                color_attachments: &attachments,
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            }));
+            if ready && target.draws.is_empty() && viewport.is_some() {
+                target
+                    .encoded
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             continue;
         };
-        for draws in &target.draws {
+        for (index, draws) in target.draws.iter().enumerate() {
             let paired = draws.iter().any(|(span, _)| {
                 let kind = span.material & assets::EntityRenderMaterialState::KIND_MASK;
                 dissolve_depth(span.material)
@@ -698,15 +738,7 @@ fn draw(
                     }),
                     stencil_ops: None,
                 };
-                let attachments = [Some(RenderPassColorAttachment {
-                    view: &target.render_view,
-                    depth_slice: None,
-                    resolve_target: (target.texture.sample_count() > 1).then_some(&target.view),
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })];
+                let attachments = [Some(coverage_attachment(target, index, target.draws.len()))];
                 let mut pass = context.begin_tracked_render_pass(RenderPassDescriptor {
                     label: Some(if prepass {
                         "private mask dissolve depth"
@@ -723,7 +755,7 @@ fn draw(
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_camera_viewport(&viewport);
+                pass.set_camera_viewport(viewport);
                 pass.set_scissor_rect(
                     viewport.physical_position.x,
                     viewport.physical_position.y,
@@ -750,7 +782,7 @@ fn draw(
                     pass.set_bind_group(0, frame, &[offset.offset]);
                     pass.set_bind_group(2, artwork, &[]);
                     pass.set_bind_group(3, mask, &[]);
-                    pass.draw(0..span.vertex_count, span.first..span.first + span.count);
+                    gpu.draw_model(&mut pass, span);
                 }
             }
         }

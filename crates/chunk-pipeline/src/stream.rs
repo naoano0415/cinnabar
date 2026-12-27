@@ -39,14 +39,8 @@ use world::{
     SubChunk, SubChunkKey, SubChunkLight, chunk_in_view,
 };
 
-#[cfg(test)]
-use world::solve_light;
-
 use client_world::LocalPlayerFeed;
 use client_world::ResolvedServerPosition;
-use client_world::{
-    BackingBlockIdentity, BlockEntityVisualDiagnostics, adjudicate_block_entity_visual,
-};
 
 mod actor_block_sync;
 pub use actor_block_sync::ActorBlockSyncFence;
@@ -73,7 +67,7 @@ mod far_summaries;
 mod full_detail;
 #[cfg(feature = "publication-test-support")]
 pub use far_summaries::FarSummaryFixture;
-pub use far_summaries::{FarColumnSummary, FarSummaryInbox, far_terrain_form};
+pub use far_summaries::{FarColumnSummary, FarSummaryInbox, far_terrain_form, far_tiles};
 pub use full_detail::FULL_DETAIL_HYSTERESIS_CHUNKS;
 mod helpers;
 mod light_diagnostics;
@@ -128,11 +122,7 @@ use meshing::sections::MeshSections;
 use meshing::types::*;
 use request_queue::RequestQueue;
 
-pub use diagnostics::{
-    BuildProfileIdentity, CohortManifestIdentity, MAX_LOCAL_RESET_DISPATCH_EVIDENCE,
-    PresentModeIdentity, PresentationSnapshot, PublicationSnapshot, PublicationStageCounters,
-    RequestClass, RequestClassDepth, RequestQueueEvidence, StageDurations, SubChunkOutcomeCounters,
-};
+pub use diagnostics::{PublicationStageCounters, SubChunkOutcomeCounters};
 #[cfg(feature = "publication-test-support")]
 pub use publication_test_support::{PublicationFixtureIdentity, PublicationFixtureSnapshot};
 use render_api::PublicationAllowance;
@@ -357,9 +347,9 @@ use model::{
 pub use block_cracks::MAX_ACTIVE_BLOCK_CRACKS;
 use client_world::{ActiveBlockCrack, BlockCrackSnapshot, BlockCrackStatus};
 pub use model::{
-    CohortProgress, ForcedRemeshManifest, ForcedRemeshManifestState, PendingSubChunkRequest,
-    SubChunkRequestBatch, ViewCohortStatus, WorldMeshChange, WorldStreamFatalError,
-    WorldStreamNormalizationStats, WorldStreamPoll, WorldStreamStats,
+    CohortProgress, PendingSubChunkRequest, SubChunkRequestBatch, ViewCohortStatus,
+    WorldMeshChange, WorldStreamFatalError, WorldStreamNormalizationStats, WorldStreamPoll,
+    WorldStreamStats,
 };
 
 /// Settings and tables every mesh job captures.
@@ -394,6 +384,7 @@ struct MeshWork {
     revisions: RevisionTracker,
     sections: MeshSections,
     mesh_jobs: scheduler::KeyedJobs<PendingMesh, MeshJob, 2>,
+    wait_profile: Option<Box<meshing::timing::MeshWaitProfile>>,
     admitted_mesh_jobs: Arc<AtomicUsize>,
     mesh_memory: meshing::memory::MeshMemoryBudget,
     air_removals: AirRemovals,
@@ -475,6 +466,9 @@ struct Retention {
     /// Resident columns due to retire when unfinished retention retired one beside them, so left
     /// unmarked. A restarted pass keeps them; any that outlive its scan are marked whole.
     unmarked_neighbours: BTreeSet<ChunkKey>,
+    /// Published sections outside draw distance whose neighbours retired.
+    edge_meshes: BTreeMap<ChunkKey, BTreeSet<i32>>,
+    edge_cursor: Option<ChunkKey>,
     chunk_radius: Option<i32>,
     /// The view radius the player asked the server for; it sets the render distance.
     requested_radius: Option<i32>,
@@ -489,7 +483,6 @@ pub struct WorldStream {
     light_diagnostics: light_diagnostics::LightingDiagnostics,
     order: client_world::ingestion::OrderedCommitState,
     block_cracks: block_cracks::BlockCracks,
-    block_entity_visuals: BlockEntityVisualDiagnostics,
     mesh_inputs: MeshInputs,
     // Field order closes the decode, mesh and light result queues in turn on drop.
     decode: DecodeQueue,

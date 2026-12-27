@@ -2,6 +2,23 @@ use super::*;
 use std::collections::HashSet;
 
 #[test]
+fn only_tintable_controls_get_masks() {
+    let mut expected = HashSet::from([
+        SWITCH_ON_IMAGE,
+        SWITCH_OFF_IMAGE,
+        CHEVRON_LEFT_IMAGE,
+        CHEVRON_UP_IMAGE,
+        CHEVRON_DOWN_IMAGE,
+        SERVER_ADD_IMAGE,
+        EXTERNAL_LINK_ICON,
+        RESET_ICON,
+    ]);
+    expected.extend(ACTION_ICONS);
+    let masks: HashSet<_> = referenced_keys().filter(|key| is_mask(key)).collect();
+    assert_eq!(masks, expected);
+}
+
+#[test]
 fn shipped_carrier_packs_masks_animations_and_loading_frames_without_game_files() {
     let still = |key: &str, side: u32, alpha: u8| assets::oreui_icons::OreUiIcon {
         key: key.into(),
@@ -63,6 +80,22 @@ fn shipped_carrier_packs_masks_animations_and_loading_frames_without_game_files(
     let mut corrupt = bytes;
     corrupt[20] ^= 1;
     assert!(shipped::decode(&corrupt).is_err());
+}
+
+/// A page costs the rows its images use, not the whole square.
+#[test]
+fn last_shared_page_is_cut_to_its_used_rows() {
+    let mut pages = packing::Pages::new(8, usize::MAX);
+    let full = pages.insert(&[10; 8 * 8 * 4], 8, 8).unwrap();
+    let tall = pages.insert(&[20; 3 * 2 * 4], 3, 2).unwrap();
+    let short = pages.insert(&[30; 3 * 4], 3, 1).unwrap();
+    let pages = pages.finish();
+    assert_eq!([full.page, tall.page, short.page], [0, 1, 1]);
+    assert_eq!(pages[0].dimensions, [8, 8]);
+    assert_eq!(pages[1].dimensions, [8, 2]);
+    assert_eq!(pages[1].pixels.len(), 8 * 2 * 4);
+    let start = usize::from(short.bounds[0]) * 4;
+    assert_eq!(pages[1].pixels[start..start + 4], [30; 4]);
 }
 
 /// Every key a screen draws must ship, so no art is ever read from an installed game.

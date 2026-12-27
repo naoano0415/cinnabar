@@ -33,10 +33,10 @@ mod held_block_entities;
 mod java;
 mod maps;
 mod modern;
-pub(crate) use modern::HeldSelection;
+pub(crate) use modern::{HeldSelection, Undrawn};
 mod native;
 mod pack;
-mod placement_cache;
+pub(super) mod placement_cache;
 mod push;
 mod reach;
 mod readiness;
@@ -142,6 +142,7 @@ struct WornGeometry {
     /// Drawn bones of each worn item's possible models, measured once per installed pack.
     reaches: BTreeMap<Box<str>, reach::BoneReaches>,
     frame_reaches: reach::FrameReaches,
+    clocks: BTreeMap<(bool, usize), Option<placement_cache::WornClocks>>,
     skull_reach: f32, // Farthest any worn head draws from the head bone.
 }
 
@@ -180,6 +181,8 @@ struct MeshSlots {
 struct PoseCaches {
     memo: PoseMemo,
     attachments: placement_cache::PlacementCache,
+    /// Storage for the controllers of the held model being drawn; empty between models.
+    held: Vec<modern::HeldDraw>,
     /// One armor piece's previous and current poses, refilled per piece.
     armor: [Vec<RenderBoneTransform>; 2],
 }
@@ -196,7 +199,7 @@ struct AttachableRigs {
     selected: std::collections::BTreeSet<EntityRigId>,
     /// Startup equipment meshes returned to the scene for registration.
     startup: std::collections::BTreeSet<EntityRigId>,
-    selections: pack::PlayerSelections,
+    selections: pack::OwnerSelections,
 }
 
 #[derive(Resource)]
@@ -234,12 +237,14 @@ pub struct EquipmentRuntime {
 impl EquipmentRuntime {
     /// Applies the current video preference to the frame's held-item model selection.
     pub fn set_show_custom_item_models(&mut self, enabled: bool) {
-        self.show_custom_item_models = enabled;
+        if self.show_custom_item_models != enabled {
+            self.show_custom_item_models = enabled;
+            self.worn.frame_reaches.clear();
+        }
     }
 
-    /// Forgets the last frame's reaches and releases memoized poses no recent frame drew.
+    /// Releases poses no recent frame drew.
     pub fn begin_frame(&mut self) {
-        self.worn.frame_reaches.clear();
         self.poses.memo.begin_frame();
         self.poses.attachments.retain(self.poses.memo.frame);
     }
@@ -391,6 +396,7 @@ impl EquipmentRuntime {
                 armor_maps: BTreeMap::new(),
                 reaches: BTreeMap::new(),
                 frame_reaches: Default::default(),
+                clocks: Default::default(),
                 skull_reach,
             },
             assets,
@@ -957,6 +963,7 @@ pub(super) fn layer_presentation(
                 reset_generation: body.input.reset_generation,
             },
             world_from_actor: body.world_from_actor,
+            position_remainder: body.position_remainder,
             texture_layer: location.layer(),
             route: ActorRigRoute::Compiled,
             tint,

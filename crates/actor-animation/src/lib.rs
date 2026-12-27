@@ -17,7 +17,8 @@ use simulation_clock::TICK_DURATION as ACTOR_TICK_DURATION;
 
 pub const MAX_RUNTIME_BONES_PER_RIG: usize = assets::MAX_ENTITY_GEOMETRY_BONES;
 const ANIMATION_TICK_SECONDS: f32 = ACTOR_TICK_DURATION.as_secs_f32();
-pub const MAX_CONTROLLER_TRANSITIONS_PER_TICK: usize = 8;
+pub const MAX_CONTROLLER_TRANSITIONS_PER_TICK: usize =
+    assets::entity::MAX_CONTROLLER_TRANSITIONS_PER_TICK;
 /// Ordinary actor allowance; large authored scripts reserve additional operations.
 pub const MAX_MOLANG_OPS_PER_ACTOR_TICK: usize = 4_096;
 pub const MAX_MOLANG_OPS_PER_WORLD_TICK: usize = 262_144;
@@ -34,14 +35,26 @@ const MAX_RUNTIME_POSE_WORK_PER_ACTOR_FRAME: usize =
     FRAME_PASSES_PER_ACTOR * MAX_RUNTIME_POSE_WORK_PER_ACTOR_TICK;
 const MAX_RUNTIME_BINDINGS_PER_RIG: usize = 4_096;
 
+/// Completed death ticks at which the Wither's overlay alpha reaches one.
+pub const WITHER_DEATH_TICKS: u16 = 200;
+
+/// White overlay strength after the given number of completed Wither death ticks.
+#[must_use]
+pub fn wither_death_overlay_alpha(death_ticks: u16) -> f32 {
+    f32::from(death_ticks.min(WITHER_DEATH_TICKS)) / f32::from(WITHER_DEATH_TICKS)
+}
+
 mod background;
 mod catalog;
 pub use catalog::ActorAnimationCatalog;
 
 mod actor;
 pub use actor::{AnimatedActor, AnimatedActors, MAX_ANIMATED_ACTORS};
+mod fire;
+pub use fire::{FIRE_FADE_TICKS, default_on_fire_color};
 pub mod consumables;
 mod properties;
+mod rest_pivots;
 mod rig_plans;
 pub use properties::{PropertyDefinition, PropertyKind};
 mod head_rotation;
@@ -56,7 +69,8 @@ use rig_map::RigMap;
 mod state;
 use state::{
     ActorRigState, ActorTickInput, AttachableRootFrame, ControllerState, EvalBudget, EvalError,
-    EvaluatedState, OperandStack, RuntimeBone, molang_tick_budget,
+    EvaluatedState, EvaluationPass, OperandStack, RuntimeBone, evaluations_budget,
+    molang_tick_budget,
 };
 mod store;
 pub use store::ActorAnimationStore;
@@ -66,6 +80,8 @@ mod attachable;
 mod boat;
 mod cape;
 pub use cape::CapePreparationQueue;
+mod clip_events;
+pub use clip_events::ActorClipEffects;
 mod clock;
 pub mod custom_emotes;
 pub use custom_emotes::{CustomEmotePose, sample_custom_emote};
@@ -82,12 +98,17 @@ pub use java::retarget::JavaRetargetCache;
 pub use java::{JavaHeldItem, JavaMotion, java_mounted_body_yaw, java_walked_distance};
 mod motion;
 mod particles;
+mod portrait;
+pub use portrait::ActorPortraitPose;
 mod pose;
-pub use particles::{ActorParticleController, ActorParticleQueries};
+pub use particles::{ActorParticleController, ActorParticleQueries, ActorQueryArgument};
 mod query;
+pub use query::{wither_invulnerable_ticks, wither_shield_powered, wither_spawn_overlay_alpha};
 mod render;
 mod render_frame;
-pub use render_frame::{ActorRenderFrame, ActorRenderLayers, AnimationLod, AnimationWork};
+pub use render_frame::{
+    ActorRenderFrame, ActorRenderLayers, AnimationLod, AnimationWork, SharedRenderLayers,
+};
 mod brandish;
 mod brush;
 mod replay;
@@ -115,7 +136,7 @@ pub use pose::MODEL_PART_ORIGIN_Y;
 use pose::compose_pose;
 pub use render::{ControllerActivity, RenderTextureLayer, RenderVisibility};
 pub use skin_layers::SkinRenderLayer;
-pub use tick::{ActorTickContext, StackVariant, WornArmor};
+pub use tick::{ActorTickContext, SlotItems, StackVariant, WornArmor};
 use tick::{advance_motion, evaluate_state};
 pub use view::{ActorAnimationView, actor_culling_bounds};
 

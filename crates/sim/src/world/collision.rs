@@ -224,14 +224,25 @@ impl<'a> PaletteWorld<'a> {
                     let layers = self.layers_at(block, &mut section)?;
                     // Every shape of the cell carries its any-layer scaffolding fact. An unknown
                     // layer fails below in scan order, discarding the whole query.
-                    let cell_has_scaffolding = layers
-                        .iter()
-                        .filter_map(|runtime_id| self.registry.physics(runtime_id))
-                        .any(|physics| physics.flags.contains(BlockPhysicsFlags::SCAFFOLDING));
-                    for runtime_id in layers.iter() {
-                        let physics = self
-                            .registry
-                            .physics(runtime_id)
+                    let resolve = |id| (id, self.registry.physics(id));
+                    let mut common = [(0, None); 2];
+                    let extra;
+                    let resolved = if layers.len() <= common.len() {
+                        for (slot, id) in common.iter_mut().zip(layers.iter()) {
+                            *slot = resolve(id);
+                        }
+                        &common[..layers.len()]
+                    } else {
+                        extra = layers.iter().map(resolve).collect::<Vec<_>>();
+                        &extra[..]
+                    };
+                    let cell_has_scaffolding = resolved.iter().any(|(_, physics)| {
+                        physics.is_some_and(|physics| {
+                            physics.flags.contains(BlockPhysicsFlags::SCAFFOLDING)
+                        })
+                    });
+                    for &(runtime_id, physics) in resolved {
+                        let physics = physics
                             .ok_or(WorldQueryError::UnknownRuntimeId { runtime_id, block })?;
                         let shapes = self.block_collision_shapes(block, physics, query)?;
                         if let Some(owner) = self.collision_actor_owner(block, physics)? {
@@ -331,6 +342,109 @@ mod tests {
         (store, registry)
     }
 
+    #[test]
+    fn geyser_palette_checks_cross_sections_and_keep_snapshot_contents() {
+        let (mut store, mut registry) = terrain();
+        registry
+            .register_physics(
+                7,
+                [],
+                0.6,
+                1.0,
+                1.0,
+                0.0,
+                BlockPhysicsFlags::default(),
+                SurfaceResponse::Geyser,
+            )
+            .unwrap();
+        let dry = PaletteWorld::for_movement(&store, &registry, 0)
+            .snapshot()
+            .unwrap();
+        store
+            .update_block(
+                SubChunkKey::new(0, 0, -1, 0),
+                world::BlockUpdate::new(8, 15, 8, 0, 7),
+                0,
+            )
+            .unwrap();
+        let world = PaletteWorld::for_movement(&store, &registry, 0);
+        let surface = SurfaceResponse::Geyser;
+        assert!(!dry.may_have_surface([8, -1, 8], 22, surface));
+        assert!(!world.may_have_surface([8, 0, 8], 22, surface));
+        assert!(world.may_have_surface([8, -1, 8], 22, surface));
+        assert!(
+            world
+                .snapshot()
+                .unwrap()
+                .may_have_surface([8, -1, 8], 22, surface)
+        );
+    }
+
+    #[test]
+    fn repeated_layer_reads_share_the_identity_and_keep_both_layers_inline() {
+        let (mut store, mut registry) = terrain();
+        registry.register(1, []).unwrap();
+        registry.register(2, []).unwrap();
+        let key = SubChunkKey::new(0, 0, 0, 0);
+        for layer in 0..2 {
+            store
+                .update_block(key, world::BlockUpdate::new(8, 8, 8, layer, layer + 1), 0)
+                .unwrap();
+            let world = PaletteWorld::for_movement(&store, &registry, 0);
+            let expected = world.block_physics([8; 3]).unwrap();
+            let mut identity = Some(expected.identity.clone());
+            let (layers, allocations) =
+                test_alloc::count(|| world.sample_layers([8; 3], &mut identity).unwrap());
+            assert_eq!(allocations, 0);
+            assert_eq!(layers.as_ref(), expected.layers.as_ref());
+            assert_eq!(identity, Some(expected.identity));
+        }
+    }
+
+    #[test]
+    fn secondary_scaffolding_annotates_the_primary_shape_without_changing_scan_order() {
+        let (mut store, mut registry) = terrain();
+        registry.register(1, [unit_block_box([0; 3])]).unwrap();
+        registry
+            .register_physics(
+                2,
+                [],
+                0.6,
+                1.0,
+                1.0,
+                0.0,
+                BlockPhysicsFlags::SCAFFOLDING,
+                SurfaceResponse::None,
+            )
+            .unwrap();
+        let key = SubChunkKey::new(0, 0, 0, 0);
+        store
+            .update_sub_chunk_blocks(
+                key,
+                &[
+                    world::BlockUpdate::new(8, 8, 8, 0, 1),
+                    world::BlockUpdate::new(8, 8, 8, 1, 2),
+                ],
+                0,
+            )
+            .unwrap();
+        let world = PaletteWorld::for_movement(&store, &registry, 0);
+        let mut hits = Vec::new();
+        let result = world
+            .scan_terrain(
+                unit_block_box([8; 3]),
+                [[8; 3]; 2],
+                &mut |_| Ok(()),
+                &mut |hit| {
+                    hits.push((hit.runtime_id, hit.cell_has_scaffolding));
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        assert!(result.is_continue());
+        assert_eq!(hits, [(Some(1), Some(true))]);
+    }
+
     /// The overworld's lowest block row, which puts its floor top at Y -104.
     const OVERWORLD_BOTTOM: i32 = -64;
 
@@ -396,7 +510,8 @@ mod tests {
         assert_eq!(state.position.y, -104.0);
     }
 
-    /// Getting off beside a column that has not arrived places no one until it does.
+    /// Getting off beside a column that has not arrived places no one until it does, whatever
+    /// the rider's height.
     #[test]
     fn a_dismount_beside_an_absent_column_waits_for_it() {
         let (store, registry) = terrain();
@@ -408,8 +523,98 @@ mod tests {
             rider_width: crate::PLAYER_WIDTH,
             rider_height: crate::PLAYER_HEIGHT,
         };
-        assert!(dismount(8.5).exit_feet(&world).is_some());
-        assert_eq!(dismount(15.5).exit_feet(&world), None);
+        assert!(dismount(8.5).exit_position(&world).is_some());
+        assert_eq!(dismount(15.5).exit_position(&world), None);
+        let giant = crate::Dismount {
+            rider_height: 2.0 * crate::MAX_COLLISION_QUERY_EXTENT,
+            ..dismount(8.5)
+        };
+        assert!(giant.exit_position(&world).is_some(), "a giant gets off");
+    }
+
+    const STONE: u32 = 1;
+    const SLAB: u32 = 2;
+
+    /// Ground whose top is Y 11, in a column holding only the section below Y 16.
+    fn ground_section() -> (ChunkStore, CollisionRegistry) {
+        let (_, mut registry) = terrain();
+        let shape = |height| Aabb::new(Vec3::ZERO, Vec3::new(1.0, height, 1.0));
+        registry.register(STONE, [shape(1.0)]).unwrap();
+        registry.register(SLAB, [shape(0.5)]).unwrap();
+        let mut store = ChunkStore::new();
+        store
+            .mark_sub_chunk_loaded(SubChunkKey::new(0, 0, 0, 0))
+            .unwrap();
+        for x in 0..16 {
+            for z in 0..16 {
+                place(&mut store, [x, 10, z], STONE);
+            }
+        }
+        (store, registry)
+    }
+
+    /// Places a block in the column at the origin.
+    fn place(store: &mut ChunkStore, [x, y, z]: [u8; 3], runtime_id: u32) {
+        let section = SubChunkKey::new(0, 0, i32::from(y / 16), 0);
+        let update = world::BlockUpdate::new(x, y % 16, z, 0, runtime_id);
+        store.update_block(section, update, 0).unwrap();
+    }
+
+    /// Where the feet of a rider `height` tall land when it gets off a still boat at `y` over
+    /// the middle of the column.
+    fn exit_feet(
+        store: &ChunkStore,
+        registry: &CollisionRegistry,
+        y: f64,
+        height: f64,
+    ) -> Option<[f32; 3]> {
+        let [x, y, z] = crate::Dismount {
+            vehicle: Vec3::new(8.5, y + 0.375, 8.5),
+            vehicle_motion: Vec3::ZERO,
+            seat: Vec3::new(8.5, y, 8.5),
+            rider_width: crate::PLAYER_WIDTH,
+            rider_height: height,
+        }
+        .exit_position(&PaletteWorld::for_movement(store, registry, 0))?;
+        Some([x, y - crate::PLAYER_NETWORK_OFFSET, z])
+    }
+
+    fn assert_near(actual: Option<[f32; 3]>, expected: [f32; 3]) {
+        let near = actual.is_some_and(|actual| {
+            (0..3).all(|axis| (actual[axis] - expected[axis]).abs() < 1.0e-4)
+        });
+        assert!(near, "{actual:?} != {expected:?}");
+    }
+
+    /// Sections of a column arrive one by one. While the one above a ledge to the north is
+    /// missing, the rider waits instead of taking the ledge for blocked and going south.
+    #[test]
+    fn a_dismount_waits_for_the_section_its_head_reaches() {
+        let (mut store, registry) = ground_section();
+        place(&mut store, [8, 12, 7], STONE);
+        place(&mut store, [8, 13, 7], SLAB);
+        assert_eq!(exit_feet(&store, &registry, 12.0, 2.7), None);
+        store
+            .mark_sub_chunk_loaded(SubChunkKey::new(0, 0, 1, 0))
+            .unwrap();
+        assert_near(exit_feet(&store, &registry, 12.0, 2.7), [8.5, 13.501, 7.5]);
+    }
+
+    /// A rider taller than one collision query stands beside its vehicle on clear ground, and a
+    /// block high up its box still sends it to another side.
+    #[test]
+    fn a_rider_taller_than_a_query_finds_the_ground_beside_it() {
+        let (mut store, registry) = ground_section();
+        store.mark_chunk_loaded(ChunkKey::new(0, 0, 0)).unwrap();
+        let tall = 2.0 * crate::MAX_COLLISION_QUERY_EXTENT;
+        for height in [tall, f64::from(f32::MAX)] {
+            assert_near(
+                exit_feet(&store, &registry, 11.0, height),
+                [8.5, 11.001, 7.5],
+            );
+        }
+        place(&mut store, [8, 211, 7], STONE);
+        assert_near(exit_feet(&store, &registry, 11.0, tall), [8.5, 11.001, 9.5]);
     }
 
     #[test]

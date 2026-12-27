@@ -71,9 +71,12 @@ impl UiPresentationRuntime {
                     Some(body) => player_preview::render_body_with_cape(
                         body,
                         skin,
-                        raster,
-                        drawn.0,
-                        drawn.1,
+                        &self.preview.menu_preview_model.rig(
+                            raster,
+                            drawn.0,
+                            drawn.1,
+                            [drawn.2.held.is_some(), false],
+                        ),
                         &drawn.2,
                         self.preview.menu_preview_model.cape.as_ref(),
                     ),
@@ -118,24 +121,34 @@ impl UiPresentationRuntime {
         self.sync_artwork_set(set);
     }
 
-    /// Requests a changed artwork set and installs completed pages.
-    pub(super) fn sync_artwork_set(&mut self, mut set: menu_artwork::ArtworkSet) {
+    /// Returns whether the requested artwork changed or new pages arrived.
+    pub(super) fn sync_artwork_set(&mut self, mut set: menu_artwork::ArtworkSet) -> bool {
+        set.layers = self.preview.menu_preview_model.layers.clone();
         set.logo = self
             .menu
             .mod_menu_branding
             .as_ref()
             .and_then(|branding| branding.logo.clone());
-        if !set.same(&self.menu.menu_artwork_set) {
+        let changed = !set.same(&self.menu.menu_artwork_set);
+        if changed {
             self.menu.menu_artwork_set = set.clone();
             self.menu.menu_artwork_loader.request(set);
         }
+        changed | self.poll_menu_artwork()
+    }
+
+    /// Installs completed artwork even when the request stayed the same.
+    pub(super) fn poll_menu_artwork(&mut self) -> bool {
         if self.menu.menu_artwork_loader.poll() {
             self.rebuild_dynamic_textures();
+            return true;
         }
+        false
     }
 
     /// Installs the latest requested art set's complete atlas.
     #[cfg(any(test, feature = "test-support"))]
+    #[track_caller]
     pub fn finish_menu_artwork(&mut self) {
         self.menu.menu_artwork_loader.wait();
         self.rebuild_dynamic_textures();

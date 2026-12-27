@@ -201,7 +201,7 @@ fn json_ui_form_release_restores_capture_after_overlay_and_response_delivery() {
         .insert_resource(AutoFly::new(false))
         .insert_resource(player)
         .insert_resource(UiRuntimeResource(runtime))
-        .insert_resource(UiPresentationResource(presentation))
+        .insert_resource(UiPresentationResource(Box::new(presentation)))
         .add_systems(
             Update,
             (
@@ -397,7 +397,7 @@ fn leave_bed_retains_return_until_server_wakes_player() {
     let centre = Vec2::new(point.x(), point.y());
     app.insert_resource(player)
         .insert_resource(UiRuntimeResource(runtime))
-        .insert_resource(UiPresentationResource(presentation))
+        .insert_resource(UiPresentationResource(Box::new(presentation)))
         .init_resource::<Time<Real>>()
         .init_resource::<Touches>()
         .init_resource::<client_presentation::local_player::LocalPlayerFrameCarrier>()
@@ -481,7 +481,7 @@ fn touch_resume_returns_capture_after_focus_loss() {
     app.insert_resource(player)
         .insert_resource(UiRuntimeResource(runtime))
         .insert_resource(menu)
-        .insert_resource(UiPresentationResource(presentation))
+        .insert_resource(UiPresentationResource(Box::new(presentation)))
         .insert_resource(MenuClipboard::with_access(|_| None, |_| true))
         .add_systems(
             Update,
@@ -578,9 +578,9 @@ fn sign_finish_retains_return_until_transport_accepts_edit() {
     let (mut app, window) = focus_app();
     app.add_message::<KeyboardInput>()
         .init_resource::<session_world::ClientWorld>()
-        .insert_resource(UiPresentationResource(
+        .insert_resource(UiPresentationResource(Box::new(
             UiPresentationRuntime::new(fixture_font()).unwrap(),
-        ))
+        )))
         .add_systems(
             Update,
             drive_sign_editor.before(client_shell::menu::screen_focus::publish_screen_focus),
@@ -643,9 +643,9 @@ fn remapped_side_button_inventory_dismissal_returns_capture() {
         .add_message::<KeyboardInput>()
         .insert_resource(menu)
         .insert_resource(MenuClipboard::with_access(|_| None, |_| true))
-        .insert_resource(UiPresentationResource(
+        .insert_resource(UiPresentationResource(Box::new(
             UiPresentationRuntime::new(fixture_font()).unwrap(),
-        ))
+        )))
         .add_systems(Update, drive_chat_keyboard_input.before(drive_menu_input))
         .add_systems(
             Update,
@@ -761,7 +761,7 @@ fn explicit_join_keeps_return_authorization_across_loading() {
         app.init_resource::<Touches>()
             .add_message::<KeyboardInput>()
             .insert_resource(menu)
-            .insert_resource(UiPresentationResource(presentation))
+            .insert_resource(UiPresentationResource(Box::new(presentation)))
             .insert_resource(MenuClipboard::with_access(|_| None, |_| true))
             .add_systems(
                 Update,
@@ -871,7 +871,7 @@ fn data_driven_app() -> (App, Entity) {
     app.add_message::<KeyboardInput>()
         .add_message::<MouseWheel>()
         .add_message::<WindowEvent>()
-        .insert_resource(UiPresentationResource(presentation))
+        .insert_resource(UiPresentationResource(Box::new(presentation)))
         .add_systems(
             Update,
             (
@@ -1003,7 +1003,7 @@ fn ordered_events_from_a_consent_frame_are_not_replayed_to_the_form() {
 fn a_press_and_release_resolve_where_the_cursor_was_for_each() {
     use bevy::{
         input::{ButtonState, mouse::MouseButtonInput},
-        window::CursorMoved,
+        window::RawCursorMoved,
     };
     use oreui::data_driven_screen::FormHit;
     let (mut app, window) = data_driven_app();
@@ -1032,10 +1032,9 @@ fn a_press_and_release_resolve_where_the_cursor_was_for_each() {
     };
     app.world_mut().write_message(edge(ButtonState::Pressed));
     app.world_mut()
-        .write_message(WindowEvent::CursorMoved(CursorMoved {
+        .write_message(WindowEvent::CursorMoved(RawCursorMoved {
             window,
-            position: on_button,
-            delta: None,
+            physical_position: on_button.as_dvec2(),
         }));
     app.world_mut().write_message(edge(ButtonState::Released));
     app.world_mut()
@@ -1074,9 +1073,37 @@ fn window_edge(window: Entity, state: bevy::input::ButtonState) -> WindowEvent {
     })
 }
 
+/// A native move between driven button edges must not cancel the virtual click.
+#[cfg(all(feature = "developer-control", not(target_arch = "wasm32")))]
+#[test]
+fn data_driven_click_keeps_the_virtual_cursor_through_native_motion() {
+    use bevy::{input::ButtonState, window::RawCursorMoved};
+    use oreui::data_driven_screen::FormHit;
+    let (mut app, window) = data_driven_app();
+    let button = target_centre(&app, FormHit::Item(9));
+    app.init_resource::<DrivenInput>();
+    app.world_mut()
+        .get_mut::<Window>(window)
+        .unwrap()
+        .set_cursor_position(Some(button));
+    app.world_mut()
+        .write_message(window_edge(window, ButtonState::Pressed));
+    app.update();
+    app.world_mut()
+        .write_message(WindowEvent::CursorMoved(RawCursorMoved {
+            window,
+            physical_position: bevy::math::DVec2::ZERO,
+        }));
+    app.world_mut()
+        .write_message(window_edge(window, ButtonState::Released));
+    app.update();
+    let mut runtime = app.world_mut().resource_mut::<UiRuntimeResource>();
+    assert!(runtime.take_client_packet().is_some());
+}
+
 #[test]
 fn a_click_after_unfocused_cursor_moves_lands_where_the_cursor_is() {
-    use bevy::{input::ButtonState, window::CursorMoved};
+    use bevy::{input::ButtonState, window::RawCursorMoved};
     use oreui::data_driven_screen::FormHit;
     let (mut app, window) = data_driven_app();
     // Layout entry 9 is the fixture's "Click me" button.
@@ -1092,10 +1119,9 @@ fn a_click_after_unfocused_cursor_moves_lands_where_the_cursor_is() {
     // The cursor moves onto the button while the window is unfocused.
     app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
     app.world_mut()
-        .write_message(WindowEvent::CursorMoved(CursorMoved {
+        .write_message(WindowEvent::CursorMoved(RawCursorMoved {
             window,
-            position: on_button,
-            delta: None,
+            physical_position: on_button.as_dvec2(),
         }));
     set_cursor(&mut app, on_button);
     app.update();
@@ -1116,7 +1142,7 @@ fn a_click_after_unfocused_cursor_moves_lands_where_the_cursor_is() {
 
 #[test]
 fn a_slider_drag_within_one_frame_writes_its_release_position() {
-    use bevy::{input::ButtonState, window::CursorMoved};
+    use bevy::{input::ButtonState, window::RawCursorMoved};
     use oreui::data_driven_screen::FormHit;
     use protocol::ddui::{
         DataPrimitive, DataStoreUpdate, ScriptedScreen, data_store_update_packet,
@@ -1139,10 +1165,9 @@ fn a_slider_drag_within_one_frame_writes_its_release_position() {
     app.world_mut()
         .write_message(window_edge(window, ButtonState::Pressed));
     app.world_mut()
-        .write_message(WindowEvent::CursorMoved(CursorMoved {
+        .write_message(WindowEvent::CursorMoved(RawCursorMoved {
             window,
-            position: end,
-            delta: None,
+            physical_position: end.as_dvec2(),
         }));
     app.world_mut()
         .write_message(window_edge(window, ButtonState::Released));

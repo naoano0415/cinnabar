@@ -1,6 +1,6 @@
 //! Drives account, world and settings services from the menu.
-use crate::runtime::network::resource_packs::PackApplication;
 use bevy::prelude::*;
+use client_packs::resource_packs::PackApplication;
 use client_runtime::{blob_cache::ClientBlobCacheOwner, network::NetworkHandle};
 use client_shell::ui_resources::UiRuntimeResource;
 use client_shell::{
@@ -45,6 +45,7 @@ pub(crate) fn drive_menu_services(
     menu.poll_catalog(launcher_account.is_some());
     menu.poll_saves();
     menu.poll_storage();
+    menu.poll_settings_transfer();
     menu.poll_accounts();
     sync_audio_settings(&menu, audio_settings);
     if let Some(support) = antialiasing {
@@ -58,7 +59,9 @@ pub(crate) fn drive_menu_services(
         client_shell::menu::sync_cinnabar_players(account, &mut runtime);
     }
     if let Some(worlds) = local_worlds.as_deref() {
-        worlds.set_player_name(if client_world.session.is_some() {
+        // Abilities come only from a server that has spawned the player, so commands can target it.
+        let spawned = player_runtime.facts.local_abilities().is_some();
+        worlds.set_player_name(if client_world.session.is_some() && spawned {
             runtime.chat_source_name()
         } else {
             ""

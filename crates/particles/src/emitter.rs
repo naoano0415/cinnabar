@@ -4,20 +4,39 @@ use std::{collections::VecDeque, sync::Arc};
 
 use super::{
     atlas::Placement,
-    def::{Direction, EffectDef, Lifetime, Rate, Shape},
+    def::{Direction, EffectDef, Lifetime, Rate, Shape, TextureSource},
     event_budget::EventBudget,
     molang::{
         Program, Queries, Rng, V_EMITTER_AGE, V_EMITTER_LIFETIME, V_EMITTER_RANDOM, V_PARTICLE_AGE,
-        V_PARTICLE_LIFETIME, V_PARTICLE_RANDOM,
+        V_PARTICLE_LIFETIME, V_PARTICLE_RANDOM, Variables,
     },
-    particle::Particle,
+    particle::{Particle, ParticleVars, offset_exact},
 };
 
 mod events;
 mod manual;
 
+pub(super) use events::EventSource;
+
 #[cfg(test)]
 mod lifetime_tests;
+#[cfg(test)]
+mod placement_tests;
+
+// Expand every alias from one coordinate/size pair, preserving append order.
+macro_rules! tile_variable_names {
+    ($($coordinate:literal, $size:literal);* $(;)?) => {
+        [$([concat!($coordinate, ".u"), concat!($coordinate, ".v"),
+            concat!($size, ".u"), concat!($size, ".v")]),*]
+    };
+}
+const TILE_VARIABLE_NAMES: [[&str; 4]; 5] = tile_variable_names! {
+    "emitter_texture_coordinate", "emitter_texture_size";
+    "emittertexturecoord", "emittertexturesize";
+    "dig_particle_texture_coordinate", "dig_particle_texture_size";
+    "ground_particle_texture_coordinate", "ground_particle_texture_size";
+    "surface_particle_texture_coordinate", "surface_particle_texture_size";
+};
 
 /// Pixels for one dynamic terrain tile.
 #[derive(Clone, Debug)]
@@ -34,6 +53,8 @@ pub struct SpawnRequest {
     /// A compiled native route; server-authored effects retain their named path.
     pub native_effect: Option<assets::facts::ParticleEffect>,
     pub position: [f32; 3],
+    /// What 32-bit rounding took from `position`, for drawing only.
+    pub position_remainder: [f32; 3],
     /// Independent uniform offsets around the emitter origin, sampled once at creation.
     pub position_spread: [f32; 3],
     /// Emitter x, y, z axes in world space; identity when absent.
@@ -47,8 +68,8 @@ pub struct SpawnRequest {
     pub inherit_velocity: Option<[f32; 3]>,
     /// Emit exactly this many particles from a manual-rate emitter.
     pub manual_count: Option<u32>,
-    /// Follows an actor (`runtime_id`, offset from its feet); the host moves the emitter each
-    /// frame from [`ParticleSystem::bound_emitters`].
+    /// Follows an actor (`runtime_id`, offset from its feet) through
+    /// [`ParticleSystem::update_bound_emitters`], which the host calls each frame.
     pub bound: Option<(u64, [f32; 3])>,
     pub actor_attachment: Option<crate::actor::ActorAttachment>,
     pub depth: u8,
@@ -77,6 +98,8 @@ pub struct Emitter {
     pub def: Arc<EffectDef>,
     pub texture: Placement,
     pub pos: [f32; 3],
+    /// What 32-bit rounding took from `pos`; the particles are placed around their sum.
+    pub remainder: [f32; 3],
     pub basis: [[f32; 3]; 3],
     pub age: f32,
     pub vars: Vec<f32>,
@@ -96,14 +119,7 @@ pub struct Emitter {
     manual_pending: u32,
     /// Native biome-tinted effects share a manual emitter for each effect/RGBA8 pair.
     pub(super) biome_tinted_key: Option<[u8; 4]>,
-}
-
-fn set_var(vars: &mut Vec<f32>, slot: u16, value: f32) {
-    let slot = slot as usize;
-    if slot >= vars.len() {
-        vars.resize(slot + 1, f32::NAN);
-    }
-    vars[slot] = value;
+    pub(super) tick_source: Option<(u64, u64)>,
 }
 
 pub(super) fn transform(basis: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
@@ -127,12 +143,25 @@ impl Emitter {
         let mut vars = vec![f32::NAN; def.interner.len()];
         for (name, value) in &request.variables {
             if let Some(slot) = def.interner.get(name) {
-                set_var(&mut vars, slot, *value);
+                vars.set(slot, *value);
+            }
+        }
+        // Tile aliases override caller variables before the creation expression runs.
+        if request.tile.is_some()
+            && matches!(def.texture, TextureSource::Terrain | TextureSource::Items)
+        {
+            let uv = texture.normalized();
+            for names in TILE_VARIABLE_NAMES {
+                for (name, value) in names.into_iter().zip(uv) {
+                    if let Some(slot) = def.interner.get(name) {
+                        vars.set(slot, value);
+                    }
+                }
             }
         }
         for index in 0..4u16 {
             let value = rng.unit();
-            set_var(&mut vars, V_EMITTER_RANDOM + index, value);
+            vars.set(V_EMITTER_RANDOM + index, value);
         }
         let mut queries = request.queries.clone();
         queries.frame_alpha = 1.0;
@@ -147,8 +176,8 @@ impl Emitter {
             ),
             Lifetime::Expression { .. } => (f32::INFINITY, 0.0),
         };
-        set_var(&mut vars, V_EMITTER_LIFETIME, active_time);
-        set_var(&mut vars, V_EMITTER_AGE, 0.0);
+        vars.set(V_EMITTER_LIFETIME, active_time);
+        vars.set(V_EMITTER_AGE, 0.0);
         if let Some(initialization) = &request.initialization {
             queries.frame_alpha = request.queries.frame_alpha;
             initialization.apply(&def.interner, &mut vars, &mut rng, &queries);
@@ -162,11 +191,16 @@ impl Emitter {
                     0.0
                 }
         });
+        let mut actor_attachment = request.actor_attachment.clone();
+        if let Some(attachment) = &mut actor_attachment {
+            attachment.require(def.interner.actor_queries());
+        }
         Self {
             id,
             def,
             texture,
             pos,
+            remainder: request.position_remainder,
             basis: request
                 .basis
                 .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
@@ -179,7 +213,7 @@ impl Emitter {
             depth: request.depth,
             done: false,
             bound: request.bound,
-            actor_attachment: request.actor_attachment.clone(),
+            actor_attachment,
             active_time: active_time.max(0.0),
             sleep_time: sleep_time.max(0.0),
             cycle: u64::MAX,
@@ -187,6 +221,7 @@ impl Emitter {
             accum: 0.0,
             manual_pending: request.manual_count.unwrap_or(1),
             biome_tinted_key: None,
+            tick_source: None,
         }
     }
 
@@ -206,7 +241,7 @@ impl Emitter {
     /// Advances the emitter clock, lifetime and spawning by `dt` seconds.
     pub fn advance(&mut self, dt: f32, output: &mut Outputs, live_budget: usize) {
         self.age += dt;
-        set_var(&mut self.vars, V_EMITTER_AGE, self.age);
+        self.vars.set(V_EMITTER_AGE, self.age);
         let def = Arc::clone(&self.def);
         if let Some(per_update) = &def.emitter.per_update {
             self.eval(per_update);
@@ -287,18 +322,18 @@ impl Emitter {
         }
     }
 
-    fn eval3(&mut self, vars: &mut Vec<f32>, programs: &[Program; 3]) -> [f32; 3] {
+    fn eval3(&mut self, vars: &mut ParticleVars, programs: &[Program; 3]) -> [f32; 3] {
         std::array::from_fn(|i| programs[i].eval(vars, &mut self.rng, &self.queries))
     }
 
     fn spawn_particle(&mut self, output: &mut Outputs) {
         let def = Arc::clone(&self.def);
-        let mut vars = self.vars.clone();
+        let mut vars = ParticleVars::copy_from(&self.vars);
         for index in 0..4u16 {
             let value = self.rng.unit();
-            set_var(&mut vars, V_PARTICLE_RANDOM + index, value);
+            vars.set(V_PARTICLE_RANDOM + index, value);
         }
-        set_var(&mut vars, V_PARTICLE_AGE, 0.0);
+        vars.set(V_PARTICLE_AGE, 0.0);
         let lifetime = def
             .particle
             .max_lifetime
@@ -307,7 +342,7 @@ impl Emitter {
                 program.eval(&mut vars, &mut self.rng, &self.queries)
             })
             .max(1e-3);
-        set_var(&mut vars, V_PARTICLE_LIFETIME, lifetime);
+        vars.set(V_PARTICLE_LIFETIME, lifetime);
 
         let (offset, direction) = self.sample_shape(&mut vars);
         let offset = if def.emitter.local_position {
@@ -346,27 +381,28 @@ impl Emitter {
             ),
             None => (0.0, 0.0),
         };
-        let pos = if def.emitter.local_position {
-            offset
+        let (pos, remainder) = if def.emitter.local_position {
+            (offset, [0.0; 3])
         } else {
-            std::array::from_fn(|i| self.pos[i] + offset[i])
+            offset_exact(self.pos, self.remainder, offset)
         };
         let mut particle = Particle::new(pos, velocity, lifetime, vars);
+        particle.remainder = remainder;
         particle.rotation = rotation;
         particle.rotation_rate = rotation_rate;
         if let Some(plane) = def.particle.kill_plane {
-            let rel: [f32; 3] = if def.emitter.local_position {
-                pos
-            } else {
-                std::array::from_fn(|i| pos[i] - self.pos[i])
-            };
             particle.plane_side =
-                plane[0] * rel[0] + plane[1] * rel[1] + plane[2] * rel[2] + plane[3];
+                plane[0] * offset[0] + plane[1] * offset[1] + plane[2] * offset[2] + plane[3];
         }
         self.particles.push_back(particle);
-        let world_pos = self.world_position(self.particles.len() - 1);
+        let (position, remainder) = self.world_position(self.particles.len() - 1);
+        let source = EventSource {
+            position,
+            remainder,
+            velocity,
+        };
         for (index, event) in def.particle.creation_events.iter().enumerate() {
-            if !self.run_event(event, world_pos, velocity, output) {
+            if !self.run_event(event, source, output) {
                 output
                     .budget
                     .skip_work(def.particle.creation_events.len() - index - 1);
@@ -375,17 +411,39 @@ impl Emitter {
         }
     }
 
-    pub fn world_position(&self, index: usize) -> [f32; 3] {
-        let p = self.particles[index].pos;
+    /// Whether the emitter still needs its actor's transform: to emit, or to place particles that
+    /// live in the actor's space.
+    pub(super) fn follows_actor(&self) -> bool {
+        !self.done || (self.def.emitter.local_position && !self.particles.is_empty())
+    }
+
+    /// Stops emission because the actor is gone, and ends the particles that lived in its space.
+    pub(super) fn lose_actor(&mut self) {
+        self.done = true;
         if self.def.emitter.local_position {
-            let rotated = transform(&self.basis, p);
-            std::array::from_fn(|i| self.pos[i] + rotated[i])
-        } else {
-            p
+            self.particles.clear();
         }
     }
 
-    fn sample_shape(&mut self, vars: &mut Vec<f32>) -> ([f32; 3], [f32; 3]) {
+    /// A particle's world position and what 32-bit rounding took from it.
+    pub fn world_position(&self, index: usize) -> ([f32; 3], [f32; 3]) {
+        let particle = &self.particles[index];
+        if self.def.emitter.local_position {
+            let offset = transform(&self.basis, particle.pos);
+            offset_exact(self.pos, self.remainder, offset)
+        } else {
+            (particle.pos, particle.remainder)
+        }
+    }
+
+    /// Moves the emitter to `position`, from which 32-bit rounding took `remainder`.
+    pub(super) fn place(&mut self, position: [f32; 3], remainder: [f32; 3], basis: [[f32; 3]; 3]) {
+        self.pos = position;
+        self.remainder = remainder;
+        self.basis = basis;
+    }
+
+    fn sample_shape(&mut self, vars: &mut ParticleVars) -> ([f32; 3], [f32; 3]) {
         let def = Arc::clone(&self.def);
         let shape = &def.emitter.shape;
         let base = self.eval3(vars, &shape.common.offset);
@@ -406,7 +464,7 @@ impl Emitter {
                 (self.sample_box(half, shape.common.surface_only), None)
             }
             Shape::EntityAabb => {
-                let dimension = |vars: &Vec<f32>, name: &str, default: f32| {
+                let dimension = |vars: &[f32], name: &str, default: f32| {
                     def.interner
                         .get(name)
                         .and_then(|slot| vars.get(slot as usize).copied())

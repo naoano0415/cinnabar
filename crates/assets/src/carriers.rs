@@ -57,9 +57,7 @@ pub enum Recipe {
     Particle,
     BlockEntity,
     Weather,
-    HudExtras,
     StarterSkins,
-    AudioPcm,
     OreUiIcons,
 }
 
@@ -75,6 +73,8 @@ pub enum Input {
     File(&'static str),
     /// The font file the given font manifest names, below `assets/fonts/`.
     FontFile(&'static str),
+    /// Optional bitmap inputs cached locally after consent.
+    JavaFont,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -90,8 +90,6 @@ pub struct Carrier {
     pub report: Option<&'static str>,
     /// Packaged startup needs it, so a failed build aborts preparation.
     pub required: bool,
-    /// Built for packaged installs; development-only carriers are not.
-    pub installed: bool,
     pub inputs: &'static [Input],
     /// Carriers whose outputs this recipe reads.
     pub reads: &'static [&'static str],
@@ -115,7 +113,6 @@ const fn carrier(
         output,
         report,
         required,
-        installed: true,
         inputs: PACK,
         reads: &[],
     }
@@ -220,6 +217,7 @@ pub const FONT: Carrier = Carrier {
         native_raster: false,
         name: "Cinnangles Sans",
         json_ui_alias: None,
+        java_pixel_units: Some(128),
         ascii_bearing: None,
         space_em_1000: None,
         manifest: include_bytes!("../../../assets/cinnangles-sans-source.json"),
@@ -231,6 +229,7 @@ pub const FONT: Carrier = Carrier {
     inputs: &[
         Input::Manifest(FONT_MANIFEST),
         Input::FontFile(FONT_MANIFEST),
+        Input::JavaFont,
     ],
     ..carrier(
         "font",
@@ -246,6 +245,7 @@ pub const FONT_TEN: Carrier = Carrier {
         native_raster: true,
         name: "Cinnangles Ten",
         json_ui_alias: Some("MinecraftTen"),
+        java_pixel_units: None,
         ascii_bearing: None,
         space_em_1000: None,
         manifest: include_bytes!("../../../assets/cinnangles-ten-source.json"),
@@ -272,6 +272,7 @@ pub const FONT_SEVEN: Carrier = Carrier {
         native_raster: true,
         name: "Cinnangles Seven",
         json_ui_alias: None,
+        java_pixel_units: None,
         ascii_bearing: None,
         space_em_1000: None,
         manifest: include_bytes!("../../../assets/cinnangles-seven-source.json"),
@@ -298,6 +299,7 @@ pub const FONT_FIVE: Carrier = Carrier {
         native_raster: true,
         name: "Cinnangles Five",
         json_ui_alias: None,
+        java_pixel_units: None,
         ascii_bearing: None,
         space_em_1000: None,
         manifest: include_bytes!("../../../assets/cinnangles-five-source.json"),
@@ -324,6 +326,7 @@ pub const FONT_FIVE_BOLD: Carrier = Carrier {
         native_raster: true,
         name: "Cinnangles Five Bold",
         json_ui_alias: None,
+        java_pixel_units: None,
         ascii_bearing: None,
         space_em_1000: None,
         manifest: include_bytes!("../../../assets/cinnangles-five-bold-source.json"),
@@ -353,6 +356,7 @@ pub const FONT_SMOOTH: Carrier = Carrier {
         native_raster: true,
         name: "Noto Sans (smooth)",
         json_ui_alias: Some("smooth"),
+        java_pixel_units: None,
         ascii_bearing: None,
         space_em_1000: None,
         manifest: include_bytes!("../../../assets/noto-sans-source.json"),
@@ -498,17 +502,6 @@ pub const WEATHER: Carrier = Carrier {
         false,
     )
 };
-pub const HUD_EXTRAS: Carrier = Carrier {
-    inputs: &[Input::Pack],
-    ..carrier(
-        "hud-extras",
-        "Compiling HUD extras",
-        Recipe::HudExtras,
-        "vanilla-v1.mcbehxt",
-        None,
-        false,
-    )
-};
 pub const STARTER_SKINS: Carrier = Carrier {
     inputs: &[Input::Pack],
     ..carrier(
@@ -529,19 +522,6 @@ pub const OREUI_ICONS: Carrier = Carrier {
         Recipe::OreUiIcons,
         "ui-oreui-icons-v1.mcbeoui",
         None,
-        false,
-    )
-};
-/// Development-only finite predecode of one reviewed sample.
-pub const AUDIO_PCM: Carrier = Carrier {
-    installed: false,
-    reads: &[AUDIO.name],
-    ..carrier(
-        "audio-pcm",
-        "Compiling reviewed PCM sample",
-        Recipe::AudioPcm,
-        "vanilla-v1.mcbepcm",
-        Some("audio-pcm-assets.json"),
         false,
     )
 };
@@ -573,9 +553,7 @@ pub const CARRIERS: &[Carrier] = &[
     PARTICLE,
     BLOCK_ENTITY,
     WEATHER,
-    HUD_EXTRAS,
     STARTER_SKINS,
-    AUDIO_PCM,
 ];
 
 impl Carrier {
@@ -663,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn a_carrier_reads_only_earlier_carriers_built_in_the_same_scope() {
+    fn a_carrier_reads_only_earlier_carriers() {
         for carrier in CARRIERS {
             for &read in carrier.reads {
                 let dependency = by_name(read).expect("every dependency names a carrier");
@@ -671,12 +649,6 @@ mod tests {
                 assert!(
                     position(read) < position(carrier.name),
                     "{} must follow {}, which it reads",
-                    carrier.name,
-                    dependency.name
-                );
-                assert!(
-                    dependency.installed || !carrier.installed,
-                    "installed {} reads development-only {}",
                     carrier.name,
                     dependency.name
                 );
@@ -691,26 +663,23 @@ mod tests {
     }
 
     #[test]
-    fn required_carriers_are_built_for_installs() {
-        assert!(required().all(|carrier| carrier.installed));
-    }
-
-    #[test]
     fn shipped_fonts_are_optional_and_independent_of_the_game_pack() {
         for carrier in CARRIERS
             .iter()
             .filter(|carrier| carrier.recipe == Recipe::Font)
         {
             assert!(!carrier.required);
-            assert!(carrier.installed);
             assert_eq!(carrier.recipe, Recipe::Font);
             assert!(!carrier.inputs.contains(&Input::Pack));
+            let java = carrier.inputs.contains(&Input::JavaFont);
+            assert_eq!(java, carrier.name == FONT.name);
+            assert_eq!(java, carrier.font_face.unwrap().java_pixel_units.is_some());
         }
     }
 
     #[test]
     fn shipped_oreui_icons_are_optional_and_independent_of_the_game_pack() {
-        const { assert!(!OREUI_ICONS.required && OREUI_ICONS.installed) };
+        const { assert!(!OREUI_ICONS.required) };
         assert_eq!(OREUI_ICONS.inputs, &[Input::Manifest(OREUI_ICONS_MANIFEST)]);
     }
 

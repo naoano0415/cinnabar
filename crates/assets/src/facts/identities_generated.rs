@@ -45,6 +45,7 @@ pub enum VanillaEntity {
     Boat,
     ChestBoat,
     Player,
+    Wither,
 }
 impl VanillaEntity {
     /// Resolves this native asset request without a runtime name table.
@@ -53,6 +54,7 @@ impl VanillaEntity {
             Self::Boat => "minecraft:boat",
             Self::ChestBoat => "minecraft:chest_boat",
             Self::Player => "minecraft:player",
+            Self::Wither => "minecraft:wither",
         }
     }
 }
@@ -68,7 +70,6 @@ pub enum VanillaItem {
     FireCharge,
     NameTag,
     RecoveryCompass,
-    Shears,
     Shield,
     SlimeBall,
     Snowball,
@@ -89,7 +90,6 @@ impl VanillaItem {
             Self::FireCharge => "minecraft:fire_charge",
             Self::NameTag => "minecraft:name_tag",
             Self::RecoveryCompass => "minecraft:recovery_compass",
-            Self::Shears => "minecraft:shears",
             Self::Shield => "minecraft:shield",
             Self::SlimeBall => "minecraft:slime_ball",
             Self::Snowball => "minecraft:snowball",

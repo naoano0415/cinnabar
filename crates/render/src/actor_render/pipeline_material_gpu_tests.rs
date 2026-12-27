@@ -278,8 +278,7 @@ fn additive_actor_material_adds_rgb_even_when_texture_alpha_is_zero() {
         .specialize(
             ActorPipelineKey {
                 msaa: Msaa::Off,
-                hdr: false,
-                enhanced: false,
+                format: render_scene::SCENE_COLOR_FORMAT,
                 material: material.gpu_word(),
                 raster: material.raster(),
             },
@@ -297,7 +296,7 @@ fn additive_actor_material_adds_rgb_even_when_texture_alpha_is_zero() {
         blend.color.dst_factor,
         bevy::render::render_resource::BlendFactor::One
     );
-    let srgb = target.format.is_srgb();
+    let srgb = target.format.has_srgb_suffix();
     let gamma = fragment.shader_defs.iter().any(
         |define| matches!(define, ShaderDefVal::Bool(name, true) if name == "ACTOR_GAMMA_BLEND"),
     );
@@ -358,8 +357,7 @@ fn alpha_weighted_additive_actor_preserves_destination_and_fades_source() {
         .specialize(
             ActorPipelineKey {
                 msaa: Msaa::Off,
-                hdr: false,
-                enhanced: false,
+                format: render_scene::SCENE_COLOR_FORMAT,
                 material: material.gpu_word(),
                 raster: material.raster(),
             },
@@ -381,7 +379,7 @@ fn alpha_weighted_additive_actor_preserves_destination_and_fades_source() {
         blend.color.dst_factor,
         bevy::render::render_resource::BlendFactor::One
     );
-    let srgb = target.format.is_srgb();
+    let srgb = target.format.has_srgb_suffix();
     let gamma = fragment.shader_defs.iter().any(
         |define| matches!(define, ShaderDefVal::Bool(name, true) if name == "ACTOR_GAMMA_BLEND"),
     );
@@ -437,8 +435,7 @@ fn actor_material_black_plate_blends_encoded_destination_channels() {
         .specialize(
             ActorPipelineKey {
                 msaa: Msaa::Off,
-                hdr: false,
-                enhanced: false,
+                format: render_scene::SCENE_COLOR_FORMAT,
                 material: material.gpu_word(),
                 raster: material.raster(),
             },
@@ -446,7 +443,11 @@ fn actor_material_black_plate_blends_encoded_destination_channels() {
         )
         .unwrap();
     let fragment = descriptor.fragment.unwrap();
-    let srgb = fragment.targets[0].as_ref().unwrap().format.is_srgb();
+    let srgb = fragment.targets[0]
+        .as_ref()
+        .unwrap()
+        .format
+        .has_srgb_suffix();
     let gamma = fragment.shader_defs.iter().any(
         |define| matches!(define, ShaderDefVal::Bool(name, true) if name == "ACTOR_GAMMA_BLEND"),
     );
@@ -502,8 +503,7 @@ fn always_passing_depth_materials_ignore_occluders_and_draw_after_opaque_geometr
             .specialize(
                 ActorPipelineKey {
                     msaa: Msaa::Off,
-                    hdr: false,
-                    enhanced: false,
+                    format: render_scene::SCENE_COLOR_FORMAT,
                     material: material.gpu_word(),
                     raster: material.raster(),
                 },
@@ -515,7 +515,11 @@ fn always_passing_depth_materials_ignore_occluders_and_draw_after_opaque_geometr
         let gamma = fragment.shader_defs.iter().any(
             |define| matches!(define, ShaderDefVal::Bool(name, true) if name == "ACTOR_GAMMA_BLEND"),
         );
-        let srgb = fragment.targets[0].as_ref().unwrap().format.is_srgb();
+        let srgb = fragment.targets[0]
+            .as_ref()
+            .unwrap()
+            .format
+            .has_srgb_suffix();
         assert_eq!((gamma, srgb), (depth_always, !depth_always));
         let depth = descriptor.depth_stencil.unwrap();
         assert_eq!(depth.depth_write_enabled, Some(true));
@@ -541,8 +545,7 @@ fn explicit_always_depth_overrides_the_dissolve_color_default() {
         .specialize(
             ActorPipelineKey {
                 msaa: Msaa::Off,
-                hdr: false,
-                enhanced: false,
+                format: render_scene::SCENE_COLOR_FORMAT,
                 material: always.word(EntityRenderMaterial::DissolveColor),
                 raster: always.raster(),
             },
@@ -563,8 +566,7 @@ fn ordinary_dissolve_color_finishes_before_depth_writing_transparency() {
         .specialize(
             ActorPipelineKey {
                 msaa: Msaa::Off,
-                hdr: false,
-                enhanced: false,
+                format: render_scene::SCENE_COLOR_FORMAT,
                 material,
                 raster: assets::entity::material::UNAUTHORED_RENDER_STATE,
             },
@@ -580,7 +582,7 @@ fn ordinary_dissolve_color_finishes_before_depth_writing_transparency() {
             .as_ref()
             .unwrap()
             .format
-            .is_srgb()
+            .has_srgb_suffix()
     );
 }
 
@@ -610,8 +612,7 @@ fn legacy_leather_preserves_alpha_and_uses_mask_alpha_only_for_dye() {
                 .specialize(
                     ActorPipelineKey {
                         msaa: Msaa::Sample4,
-                        hdr: false,
-                        enhanced: false,
+                        format: render_scene::SCENE_COLOR_FORMAT,
                         material: material.gpu_word(),
                         raster: material.raster(),
                     },
@@ -715,8 +716,7 @@ fn authored_depth_equal_and_channel_writes_reach_the_pipeline() {
             .specialize(
                 ActorPipelineKey {
                     msaa: Msaa::Off,
-                    hdr: false,
-                    enhanced: false,
+                    format: render_scene::SCENE_COLOR_FORMAT,
                     material: state.word(EntityRenderMaterial::Default),
                     raster: state.raster(),
                 },
@@ -799,8 +799,7 @@ fn color_mask_alpha_test_never_uses_alpha_to_coverage() {
         .specialize(
             ActorPipelineKey {
                 msaa: Msaa::Sample4,
-                hdr: false,
-                enhanced: false,
+                format: render_scene::SCENE_COLOR_FORMAT,
                 material: state.word(EntityRenderMaterial::Default),
                 raster: state.raster(),
             },

@@ -41,7 +41,15 @@ const fn reserved_cores(cores: usize) -> usize {
 const DECODE_MAX_WAIT: Duration = Duration::from_millis(4);
 const LIGHT_MAX_WAIT: Duration = Duration::from_millis(16);
 
-/// Work classes in scheduling order: mesh gates chunks appearing, decode feeds it, light and summaries trail.
+/// One native background worker starts queued light without waiting for it to age.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Worker {
+    Foreground,
+    Background,
+    LightFirst,
+}
+
+/// Urgent work precedes all lanes on every worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lane {
     Mesh,
@@ -134,10 +142,11 @@ impl Queues {
     /// Alternates worker eligibility so overdue light cannot occupy every browser turn.
     #[cfg(any(test, target_arch = "wasm32"))]
     fn take_cooperative(&mut self, now: Moment) -> Option<Job> {
-        let background = !self.foreground_turn;
         let job = self
-            .take(background, now)
-            .or_else(|| (!background).then(|| self.take(true, now)).flatten())
+            .foreground_turn
+            .then(|| self.take(Worker::Foreground, now))
+            .flatten()
+            .or_else(|| self.take(Worker::Background, now))
             .map(|taken| taken.job);
         if job.is_some() {
             self.foreground_turn = !self.foreground_turn;
@@ -147,7 +156,7 @@ impl Queues {
 
     /// Next job for a worker at time `now`; the clock is a parameter so ageing is testable.
     /// Urgent work comes first on any thread and never runs below frame priority.
-    fn take(&mut self, background: bool, now: Moment) -> Option<Taken> {
+    fn take(&mut self, worker: Worker, now: Moment) -> Option<Taken> {
         if let Some((_, job)) = self.urgent.pop_front() {
             return Some(Taken {
                 job,
@@ -159,7 +168,10 @@ impl Queues {
                 .front()
                 .is_some_and(|(queued, _)| now.saturating_duration_since(*queued) >= limit)
         };
-        let lane = if background && overdue(&self.light, LIGHT_MAX_WAIT) {
+        let background = worker != Worker::Foreground;
+        let lane = if (worker == Worker::LightFirst && !self.light.is_empty())
+            || (background && overdue(&self.light, LIGHT_MAX_WAIT))
+        {
             Lane::Light
         } else if overdue(&self.decode, DECODE_MAX_WAIT) || self.mesh.is_empty() {
             if self.decode.is_empty() && background {
@@ -252,7 +264,7 @@ impl Shared {
     }
 }
 
-/// World queues; native light jobs run on the lowered-priority background share.
+/// World queues; native light jobs share background workers with streaming.
 pub(super) struct WorldPool {
     shared: Arc<Shared>,
     size: PoolSize,
@@ -263,17 +275,14 @@ pub fn world_worker_threads(cores: usize) -> usize {
     PoolSize::for_cores(cores).threads()
 }
 
-/// Diagnostic cap on the logical processors every thread pool sizes itself for.
-const CORES_ENV: &str = "CINNABAR_CPU_CORES";
-
 /// Logical processors the client's pools are sized for: the machine's count, or fewer when
-/// [`CORES_ENV`] asks for a smaller machine.
+/// [`cpu_cores::CORES_ENV`] asks for a smaller machine.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn logical_cores() -> usize {
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     worker_core_budget(
         available,
-        std::env::var(CORES_ENV).ok().as_deref(),
+        std::env::var(cpu_cores::CORES_ENV).ok().as_deref(),
         cfg!(target_os = "android"),
     )
 }
@@ -282,16 +291,7 @@ pub fn logical_cores() -> usize {
 #[cfg(any(test, not(target_arch = "wasm32")))]
 fn worker_core_budget(available: usize, requested: Option<&str>, android: bool) -> usize {
     let available = if android { available.min(4) } else { available };
-    capped_cores(available, requested)
-}
-
-/// Applies a positive integer cap below `available`; anything else keeps `available`.
-#[cfg(any(test, not(target_arch = "wasm32")))]
-fn capped_cores(available: usize, requested: Option<&str>) -> usize {
-    requested
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|&cores| cores > 0)
-        .map_or(available, |cores| cores.min(available))
+    cpu_cores::capped_cores(available, requested)
 }
 
 /// Runs pre-stream work on a temporary normal-priority pool sized like the world pool.
@@ -309,13 +309,16 @@ pub fn on_idle_world_cores<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     }
 }
 
-pub(super) static WORKERS: LazyLock<WorldPool> = LazyLock::new(|| {
+pub(super) static WORKERS: LazyLock<WorldPool> = LazyLock::new(|| WorldPool::new(pool_size()));
+
+/// The size [`WORKERS`] has on this machine, without starting it.
+pub(super) fn pool_size() -> PoolSize {
     #[cfg(not(target_arch = "wasm32"))]
     let cores = logical_cores();
     #[cfg(target_arch = "wasm32")]
     let cores = 1;
-    WorldPool::new(PoolSize::for_cores(cores))
-});
+    PoolSize::for_cores(cores)
+}
 
 impl WorldPool {
     /// Submits detached work to the executor driven by the browser host.
@@ -347,6 +350,15 @@ impl WorldPool {
 
     pub(super) const fn size(&self) -> PoolSize {
         self.size
+    }
+
+    /// Queued urgent, mesh, decode and light jobs limit new far-tile builds.
+    pub(super) fn near_work_pending(&self) -> bool {
+        let queues = self.shared.lock();
+        !queues.urgent.is_empty()
+            || !queues.mesh.is_empty()
+            || !queues.decode.is_empty()
+            || !queues.light.is_empty()
     }
 
     /// Accepts a finite job without running it on the submitting thread.
@@ -393,7 +405,6 @@ pub(super) struct DispatchBatch<'a> {
 impl DispatchBatch<'_> {
     /// Adds an independent task without waking or locking the pool yet; an `urgent` one, for a
     /// block the local player just changed, runs ahead of every lane's backlog.
-    #[cfg(test)]
     pub(super) fn spawn(&mut self, urgent: bool, job: impl FnOnce() + Send + 'static) {
         self.spawn_with_scratch(urgent, move |_| job());
     }
@@ -453,6 +464,12 @@ impl<T> ResultSink<T> for Sender<T> {
 impl<T> ResultSink<T> for MailboxSender<T> {
     fn publish(&self, result: T) {
         let _ = self.send(result);
+    }
+}
+
+impl<T> ResultSink<Vec<T>> for MailboxSender<T> {
+    fn publish(&self, results: Vec<T>) {
+        self.send_batch(results);
     }
 }
 

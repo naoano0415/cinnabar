@@ -48,7 +48,7 @@ impl UiPresentationRuntime {
         let screen = view.screen;
         self.menu.menu_scrolls.configure_motion(
             view.settings_options.value(SettingId::ScreenAnimations) != 0,
-            self.time.clock.seconds(),
+            self.time.clock.menu_seconds(),
         );
         let title_artwork = if screen == MenuScreen::Home && !progress {
             self.home_title_icon()
@@ -84,7 +84,7 @@ impl UiPresentationRuntime {
             content: size,
             translate,
             language: [0; 3],
-            now: self.time.clock.seconds(),
+            now: self.time.clock.menu_seconds(),
             nodes: &mut *nodes,
             next: &mut *next,
             renderers: &mut [],
@@ -99,7 +99,6 @@ impl UiPresentationRuntime {
             self.projections.menu_focus = focus;
         }
         if paint.settings_input {
-            self.menu.settings_slider_drag_targets.clear();
             self.projections.oreui_settings_input = true;
         }
         let mut hits = self.window_hits(output.hits)?;
@@ -346,10 +345,13 @@ impl UiPresentationRuntime {
         size: [f32; 2],
     ) -> Result<(), UiPresentationError> {
         let clock = &self.time.clock;
-        Ok(self
-            .screens
-            .oreui
-            .finish_motion(nodes, next, &|| clock.seconds(), size)?)
+        Ok(self.screens.oreui.finish_motion(
+            nodes,
+            next,
+            &|| clock.seconds(),
+            size,
+            self.safe_area,
+        )?)
     }
 
     pub(in super::super) fn append_oreui_loading(
@@ -440,7 +442,7 @@ impl UiPresentationRuntime {
     }
 
     /// The bed screen's hit rects from the last frame.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn bed_hits(&self) -> &[(BedHit, UiRect)] {
         self.screens.bed.hits()
     }
@@ -525,9 +527,8 @@ pub(in crate::ui_runtime::presentation) fn with_oreui_pages(
                 .map_err(|error| format!("{error:?}"))?,
         );
     }
-    let dynamic_start = pages.len();
-    pages.extend_from_slice(&textures.pages()[textures.dynamic_start()..]);
-    UiRenderTextureArray::with_source_identity(pages, dynamic_start, textures.static_identity())
+    textures
+        .replace_static(pages, textures.static_identity())
         .map_err(|error| format!("{error:?}"))
 }
 
@@ -572,7 +573,7 @@ impl UiPresentationRuntime {
             .map_err(UiPresentationError::Geometry)
     }
 
-    fn window_hits(
+    pub(super) fn window_hits(
         &self,
         hits: Vec<(MenuAction, UiRect)>,
     ) -> Result<Vec<(MenuAction, UiRect)>, UiPresentationError> {
@@ -607,7 +608,7 @@ impl UiPresentationRuntime {
             .collect()
     }
 
-    fn window_focus_targets(
+    pub(super) fn window_focus_targets(
         &self,
         targets: Vec<launcher::menu::view::SettingsFocusTarget>,
     ) -> Result<Vec<launcher::menu::view::SettingsFocusTarget>, UiPresentationError> {

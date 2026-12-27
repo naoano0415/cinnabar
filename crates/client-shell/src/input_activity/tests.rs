@@ -6,8 +6,8 @@ use bevy::{
         mouse::MouseButtonInput,
         touch::TouchInput,
     },
+    math::Vec2,
     prelude::{App, Entity, IntoScheduleConfigs, ResMut, Resource, Update},
-    window::CursorMoved,
 };
 
 #[derive(Resource, Default)]
@@ -198,11 +198,10 @@ fn key(key_code: KeyCode) -> WindowEvent {
     })
 }
 
-fn moved(delta: Vec2) -> WindowEvent {
-    WindowEvent::CursorMoved(CursorMoved {
+fn moved(position: Vec2) -> WindowEvent {
+    WindowEvent::CursorMoved(RawCursorMoved {
         window: Entity::PLACEHOLDER,
-        position: Vec2::ONE,
-        delta: Some(delta),
+        physical_position: position.as_dvec2(),
     })
 }
 
@@ -210,7 +209,10 @@ fn moved(delta: Vec2) -> WindowEvent {
 #[test]
 fn a_screen_keeps_the_mode_until_another_device_is_used() {
     let (mut app, pad) = screen_app();
-    assert_eq!(after(&mut app, None), InputMode::KeyboardMouse);
+    assert_eq!(
+        after(&mut app, Some(moved(Vec2::ZERO))),
+        InputMode::KeyboardMouse
+    );
 
     let press = |app: &mut App, down: bool| {
         let mut pad = app.world_mut().get_mut::<Gamepad>(pad).unwrap();
@@ -372,7 +374,7 @@ fn gameplay_follows_the_router() {
     assert_eq!(after(&mut app, None), InputMode::GamePad);
 }
 
-/// An iOS player in gameplay, where the router reports a keyboard and mouse nobody connected.
+/// An iOS player with a keyboard and mouse fallback from the router.
 fn ios_gameplay_app() -> (App, Entity) {
     let (mut app, pad) = screen_app();
     app.insert_resource(ScreenFocus::default());
@@ -439,4 +441,22 @@ fn an_unprompted_ios_form_before_any_input_is_touch() {
     let (mut app, _) = ios_gameplay_app();
     open_screen(&mut app);
     assert_eq!(after(&mut app, None), InputMode::Touch);
+}
+
+/// A screen opened after mobile gameplay inherits its mode until it gets its own input.
+#[test]
+fn mobile_forms_inherit_the_gameplay_device() {
+    for os in ["android", "ios"] {
+        let (mut app, _) = ios_gameplay_app();
+        app.world_mut().resource_mut::<Mode>().os = os;
+        app.insert_resource(EffectiveGameplayInputMode(InputMode::GamePad));
+        app.update();
+        assert_eq!(after(&mut app, None), InputMode::GamePad);
+        open_screen(&mut app);
+        assert_eq!(after(&mut app, None), InputMode::GamePad);
+        assert_eq!(
+            after(&mut app, Some(touch(TouchPhase::Started))),
+            InputMode::Touch
+        );
+    }
 }

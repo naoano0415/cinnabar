@@ -99,6 +99,20 @@ fn frames_without_a_swap_chain_stay_within_the_in_flight_bound() {
     }
 }
 
+/// A submission without a waitable index still delivers completion callbacks.
+#[test]
+fn polling_without_an_index_runs_callbacks_without_tracking_a_frame() {
+    let (device, queue) = wgpu::Device::noop(&Default::default());
+    let frames = FramesInFlight::default();
+    let completed = Arc::new(AtomicBool::new(false));
+    let receipt = Arc::clone(&completed);
+    queue.on_submitted_work_done(move || receipt.store(true, Ordering::Release));
+    assert!(!completed.load(Ordering::Acquire));
+    frames.finish_frame(&device, None).expect("frame poll");
+    assert!(completed.load(Ordering::Acquire));
+    assert!(frames.0.lock().unwrap().is_empty());
+}
+
 /// Stands in for the render graph: records one command and submits the frame.
 fn submit_frame(
     device: Res<RenderDevice>,
@@ -351,6 +365,51 @@ struct AfterGraph(Arc<AtomicBool>);
 fn register_after_graph(completion: super::FrameCompletion, after: Res<AfterGraph>) {
     let after = after.0.clone();
     completion.after_submit(move || after.store(true, Ordering::Release));
+}
+
+/// A deferred submit and poll belong to the tail. A headless frame has no presentation.
+#[test]
+fn profile_records_only_the_work_deferred_into_the_tail() {
+    use bevy::render::renderer::{FrameSubmission, FrameTailOnRenderThread, RenderFrameTail};
+    use render_scene::{RuntimeStage, RuntimeStageProfiler};
+    for deferred in [false, true] {
+        let profiler = RuntimeStageProfiler::new(true);
+        let (mut app, _) = crate::queue_review_support::app();
+        app.add_schedule(Render::base_schedule())
+            .init_resource::<PendingCommandBuffers>()
+            .init_resource::<RenderFrameTail>()
+            .init_resource::<FrameSubmission>()
+            .insert_resource(profiler.clone())
+            .insert_resource(FrameTailOnRenderThread);
+        super::install(app.main_mut());
+        crate::runtime_profile_trace::install_surface_trace(app.main_mut());
+        let graph = if deferred {
+            submit_frame_in_tail.into_configs()
+        } else {
+            submit_frame.into_configs()
+        };
+        app.add_systems(
+            Render,
+            graph
+                .in_set(RenderSystems::Render)
+                .after(crate::runtime_profile_trace::before_graph)
+                .before(crate::runtime_profile_trace::after_graph),
+        );
+        let counts = || {
+            let samples = profiler.stage_samples().unwrap();
+            [
+                RuntimeStage::RenderTail,
+                RuntimeStage::RenderSubmit,
+                RuntimeStage::RenderPresent,
+                RuntimeStage::RenderDevicePoll,
+            ]
+            .map(|stage| samples[stage as usize].count)
+        };
+        app.world_mut().run_schedule(Render);
+        assert_eq!(counts(), [0; 4]);
+        app.world().resource::<RenderFrameTail>().run();
+        assert_eq!(counts(), [1, u64::from(deferred), 0, 1]);
+    }
 }
 
 /// A graph submitted in the frame tail keeps later work, the frame's bound and its poll behind

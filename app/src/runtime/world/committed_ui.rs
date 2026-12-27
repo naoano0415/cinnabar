@@ -19,6 +19,7 @@ pub(crate) fn drain_committed_ui_before_authority(
     clock: Res<WorldClock>,
     mut ui_runtime: ResMut<UiRuntimeResource>,
     time: Res<Time<Real>>,
+    #[cfg(not(target_arch = "wasm32"))] mut extension: Option<ResMut<crate::modding::ModRuntime>>,
 ) {
     let session = clock.session_generation();
     let ability_stream = client_world
@@ -88,13 +89,24 @@ pub(crate) fn drain_committed_ui_before_authority(
             .command_block_mut()
             .synchronize_epoch(dimension_epoch);
     }
+    if !ui_runtime.locator_epoch_synchronized(dimension_epoch) {
+        ui_runtime.synchronize_locator_epoch(dimension_epoch);
+    }
     let committed_ui = stream.take_committed_ui();
     let local_millis = u64::try_from(time.elapsed().as_millis()).unwrap_or(u64::MAX);
     if !committed_ui.is_empty() {
-        // Rawtext score owners and selectors resolve against the stream's
-        // authoritative actor names and player list as of this drain.
-        client_shell::ui_resources::update(&mut ui_runtime, |ui| refresh_identities(stream, ui));
+        client_shell::ui_resources::update(&mut ui_runtime, |ui| {
+            ui.refresh_committed_identities(
+                stream.biome_tint_identity().stream(),
+                None,
+                stream.authority(),
+            )
+        });
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut chat = extension
+        .as_deref_mut()
+        .and_then(crate::modding::ModRuntime::chat_message_handler);
     for committed in committed_ui {
         let result = match committed {
             // Every message reaches the extension: its ingress drops and counts envelopes of a
@@ -234,7 +246,13 @@ pub(crate) fn drain_committed_ui_before_authority(
                 }
                 let restated = matches!(&event, protocol::UiEvent::Score(scores)
                     if ui_runtime.restates_scores(scores));
-                let applied = ui_runtime.bypass_change_detection().apply(
+                #[cfg(not(target_arch = "wasm32"))]
+                let handler = chat
+                    .as_mut()
+                    .map(|f| f as &mut client_ui::ui_runtime::event_apply::ChatHandler<'_>);
+                #[cfg(target_arch = "wasm32")]
+                let handler = None;
+                let applied = ui_runtime.bypass_change_detection().apply_with_chat(
                     player_runtime.bypass_change_detection(),
                     SequencedUiEvent {
                         session_id: clock.session_generation(),
@@ -243,6 +261,7 @@ pub(crate) fn drain_committed_ui_before_authority(
                         server_tick: None,
                         event,
                     },
+                    handler,
                 );
                 if !restated {
                     ui_runtime.set_changed();
@@ -364,46 +383,23 @@ pub(crate) fn drain_committed_ui_before_authority(
     }
 }
 
-/// Refreshes Tab/rawtext identity state when a committed player-list marker
-/// reports that the authoritative roster changed without a UI packet. Whether anything the UI
-/// keeps changed.
+/// The last marker covers the entire committed roster, even without a UI packet.
 pub(super) fn refresh_player_list_cache_for_controls(
     stream: &WorldStream,
     ui_runtime: &mut UiRuntime,
     controls: &[CommittedControlEvent],
 ) -> bool {
-    player_list_changed(controls) && refresh_identities(stream, ui_runtime)
-}
-
-/// Copies the authoritative score owners, player list and roster skins; whether any changed.
-fn refresh_identities(stream: &WorldStream, ui_runtime: &mut UiRuntime) -> bool {
-    let authority = stream.authority();
-    ui_runtime.refresh_raw_text_identities(
-        |unique_id| authority.actor_display_name(unique_id),
-        authority.player_list_usernames(),
-    ) | ui_runtime
-        .session
-        .player_roster
-        .set_entries(authority.player_list_roster())
-        | refresh_roster_skins(stream, ui_runtime)
-}
-
-/// Whether `controls` report that the authoritative roster changed.
-fn player_list_changed(controls: &[CommittedControlEvent]) -> bool {
-    controls
-        .iter()
-        .any(|control| matches!(control, CommittedControlEvent::PlayerListChanged { .. }))
-}
-
-/// Copies admitted skin handles from the roster, without requiring a spawned actor; whether any
-/// changed.
-fn refresh_roster_skins(stream: &WorldStream, ui_runtime: &mut UiRuntime) -> bool {
-    ui_runtime.session.player_roster.set_skins(|uuid| {
-        match stream.authority().player_list_skin(uuid) {
-            Some(protocol::PlayerSkin::Standard(skin)) => Some(skin.clone()),
-            _ => None,
-        }
-    })
+    let Some(sequence) = controls.iter().rev().find_map(|control| match control {
+        CommittedControlEvent::PlayerListChanged { sequence } => Some(*sequence),
+        _ => None,
+    }) else {
+        return false;
+    };
+    ui_runtime.refresh_committed_identities(
+        stream.biome_tint_identity().stream(),
+        Some(sequence),
+        stream.authority(),
+    )
 }
 
 #[cfg(test)]

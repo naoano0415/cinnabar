@@ -114,7 +114,7 @@ type ProfileAchievement struct {
 	SuggestedOrder *int   `json:"suggested_order,omitempty"`
 }
 
-// PingResult is one server's RakNet pong as the server rows show it.
+// PingResult is one server's status as the server rows show it.
 type PingResult struct {
 	Address    string `json:"address"`
 	Online     bool   `json:"online"`
@@ -122,6 +122,7 @@ type PingResult struct {
 	MaxPlayers int    `json:"max_players"`
 	PingMillis int64  `json:"ping_ms"`
 	MOTD       string `json:"motd,omitempty"`
+	AvatarURL  string `json:"avatar_url,omitempty"`
 }
 
 // Home is what the start screen shows from services; a failed part is named in Errors.

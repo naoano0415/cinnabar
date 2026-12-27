@@ -3,12 +3,17 @@ use bevy::prelude::IntoScheduleConfigs;
 use bevy::prelude::{App, Local, MessageReader, Real, Res, ResMut, Time, Update};
 use client_audio::audio::{
     AudioSettings,
-    local::LocalMotion,
+    local::{ElytraMotion, LocalMotion},
     systems::{IngestState, UiSoundCue, ambience::AmbientState},
 };
 use client_audio::audio_ingress::SequencedAudioEvent;
+use client_audio::named_audio::AudioDevice;
+use client_shell::ui_resources::UiRuntimeResource;
+use launcher::menu::audio_output::{
+    HELP_URL, OutageNotice, UNAVAILABLE_MESSAGE, UNAVAILABLE_TITLE,
+};
 use render_scene::{ParticleSimulation, RuntimeStage, RuntimeStageProfiler};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 use {
     super::predicted::{
         drive_actor_audio, drive_attack_cues, drive_block_cues, drive_consume_audio,
@@ -16,7 +21,10 @@ use {
     client_audio::audio::AudioEngine,
 };
 use {
-    crate::particles::ParticleInbox,
+    crate::{
+        particles::ParticleInbox,
+        runtime::world::{publication::drive_world_stream, reconcile_world_stream_before_physics},
+    },
     client_interaction::movement::{LocalPhysicsController, PhysicsCollisionRegistries},
     client_presentation::local_player::LocalViewPose,
     session_world::ClientWorld,
@@ -48,11 +56,18 @@ pub(crate) fn configure(app: &mut App) {
             .after(client_state::ClientFrameSet::Camera)
             .after(client_state::ModCameraInputSet),
     )
-        // A late session end precedes these, and its restart can wait for the end of the frame.
         .chain_ignore_deferred()
-        .after_ignore_deferred(crate::named_audio::drain_live_named_audio);
+        // Sounds see every event and every change of stream this frame makes.
+        .after(reconcile_world_stream_before_physics)
+        .after(drive_world_stream);
     #[cfg(not(target_arch = "wasm32"))]
-    let systems = systems.after(crate::ui_runtime::drive_world_inventory_keys);
+    let systems = systems
+        .after(crate::local_player::publish_local_player_frame)
+        .after(crate::session::drive_session)
+        // The restart a late session end defers can wait for the end of the frame.
+        .after_ignore_deferred(crate::session::follow_server_transfer)
+        .after_ignore_deferred(crate::session::recover_session_failure)
+        .after(crate::ui_runtime::drive_world_inventory_keys);
     app.add_plugins(client_audio::ClientAudioPlugin)
         .add_systems(Update, systems);
 }
@@ -109,13 +124,36 @@ pub(crate) fn ingest_audio_events(
     );
 }
 
-/// Borrows current owner facts and forwards them at the existing system boundary.
+/// Use the last two tick positions even when this frame ran zero or several ticks.
+fn elytra_motion(world: &ClientWorld, physics: &LocalPhysicsController) -> Option<ElytraMotion> {
+    let state = physics.state()?;
+    if physics.mode() != sim::MovementMode::Gliding
+        || state.on_ground
+        || world.stream().is_none()
+        || world.dimension_transfer_active()
+    {
+        return None;
+    }
+    let position = physics.network_position()?;
+    let mut previous = position;
+    physics.visit_completed_ticks(state.tick.checked_sub(2), &mut |sample, _, _| {
+        if sample.tick < state.tick {
+            previous = sample.position;
+        }
+    });
+    Some(ElytraMotion {
+        position,
+        displacement: std::array::from_fn(|axis| position[axis] - previous[axis]),
+    })
+}
+
+/// Wind follows audio updates while individual motion cues follow physics ticks.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_local_motion(
     world: Res<ClientWorld>,
     collisions: Option<Res<PhysicsCollisionRegistries>>,
     physics: Res<LocalPhysicsController>,
-    engine: ResMut<AudioEngine>,
+    mut engine: ResMut<AudioEngine>,
     motion: Local<LocalMotion>,
     last_tick: Local<Option<u64>>,
     profiler: Option<Res<RuntimeStageProfiler>>,
@@ -123,6 +161,7 @@ pub(crate) fn drive_local_motion(
     let _timer = profiler
         .as_deref()
         .map(|profiler| profiler.time(RuntimeStage::Audio));
+    engine.update_elytra(elytra_motion(&world, &physics));
     client_audio::audio::systems::drive_local_motion(
         client_audio::observations::WorldObservation {
             stream: world.stream(),
@@ -145,7 +184,7 @@ pub(crate) fn drive_ambience(
     collisions: Option<Res<PhysicsCollisionRegistries>>,
     view: Res<LocalViewPose>,
     player_runtime: Option<Res<client_state::PlayerRuntime>>,
-    ui: Option<Res<client_shell::ui_resources::UiRuntimeResource>>,
+    ui: Option<Res<UiRuntimeResource>>,
     engine: ResMut<AudioEngine>,
     state: Local<AmbientState>,
     profiler: Option<Res<RuntimeStageProfiler>>,
@@ -210,8 +249,8 @@ pub(crate) fn drive_weather_and_particles(
 pub(crate) fn pump_audio(
     time: Res<Time>,
     real_time: Res<Time<Real>>,
-    ui: Option<ResMut<client_shell::ui_resources::UiRuntimeResource>>,
-    mut outage: Local<launcher::menu::audio_output::OutageNotice>,
+    ui: Option<ResMut<UiRuntimeResource>>,
+    mut outage: Local<OutageNotice>,
     view: Res<LocalViewPose>,
     camera: bevy::prelude::Query<
         &bevy::prelude::Transform,
@@ -220,17 +259,12 @@ pub(crate) fn pump_audio(
     server_camera: Option<Res<client_presentation::camera::ServerCameraView>>,
     settings: Res<AudioSettings>,
     engine: ResMut<AudioEngine>,
-    mut device: Option<bevy::prelude::NonSendMut<client_audio::named_audio::AudioDevice>>,
+    mut device: Option<bevy::prelude::NonSendMut<AudioDevice>>,
     profiler: Option<Res<RuntimeStageProfiler>>,
     #[cfg(not(target_arch = "wasm32"))] mut mods: Option<ResMut<crate::modding::ModRuntime>>,
 ) {
     if let (Some(device), Some(ui)) = (device.as_deref_mut(), ui) {
-        crate::named_audio::notify_audio_output_unavailable(
-            device,
-            ui,
-            real_time.elapsed(),
-            &mut outage,
-        );
+        notify_audio_output_unavailable(device, ui, real_time.elapsed(), &mut outage);
     }
     let _timer = profiler
         .as_deref()
@@ -244,26 +278,171 @@ pub(crate) fn pump_audio(
             .and_then(|camera| camera.active_listener()),
     );
     #[cfg(not(target_arch = "wasm32"))]
+    let mut engine = engine;
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(hosts) = mods
         .as_deref_mut()
-        .and_then(crate::modding::ModRuntime::sound_handlers)
+        .and_then(crate::modding::ModRuntime::audio_hosts)
     {
-        client_audio::audio::systems::pump_audio_filtered(
-            time,
-            listener,
-            settings,
-            engine,
-            device,
-            |events| Some(super::filter::apply(hosts, events)),
-        );
-        return;
+        // Built-in cues have already queued. Mod playback never occupies a UI slot.
+        for sound in hosts.take_sounds() {
+            engine.enqueue(
+                client_audio::audio::engine::SoundRequest::new(sound.name)
+                    .scaled(sound.volume, sound.pitch),
+            );
+        }
+        if hosts.has_sound_handlers() {
+            client_audio::audio::systems::pump_audio_filtered(
+                time,
+                listener,
+                settings,
+                engine,
+                device,
+                |events| Some(super::filter::apply(hosts, events)),
+            );
+            return;
+        }
     }
     client_audio::audio::systems::pump_audio(time, listener, settings, engine, device);
+}
+
+/// Raises the "No audio" toast once each time the sound output stays unopenable, in menus
+/// and in game, and logs where the step-by-step fixes are. `now` is the real time since
+/// startup that stamps the toast; `ui` is only written, and so only marked changed, when the
+/// toast is raised.
+fn notify_audio_output_unavailable(
+    device: &mut AudioDevice,
+    mut ui: ResMut<UiRuntimeResource>,
+    now: std::time::Duration,
+    notice: &mut OutageNotice,
+) {
+    if !notice.observe(device.output_unavailable()) {
+        return;
+    }
+    bevy::log::warn!(
+        help = HELP_URL,
+        "sound output still unavailable; showing the No audio toast"
+    );
+    let now_millis = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
+    ui.0.push_client_toast(
+        Arc::from(UNAVAILABLE_TITLE),
+        Arc::from(UNAVAILABLE_MESSAGE),
+        now_millis,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Air;
+
+    impl sim::CollisionWorld for Air {
+        fn collision_boxes(
+            &self,
+            _: sim::Aabb,
+        ) -> Result<sim::CollisionQuery<Vec<sim::Aabb>>, sim::WorldQueryError> {
+            Ok(sim::CollisionQuery::synthetic(Vec::new()))
+        }
+    }
+
+    /// Capture the request before any device or sound bank is needed.
+    fn wind_position(app: &mut App) -> Option<[f32; 3]> {
+        app.update();
+        let mut position = None;
+        app.world_mut().resource_mut::<AudioEngine>().pump_filtered(
+            None,
+            0.0,
+            &AudioSettings::default(),
+            |events| {
+                assert_eq!(events.len(), 1);
+                assert_eq!(&*events[0].name, "elytra.loop");
+                assert!(events[0].looping);
+                position = events[0].position;
+                Some(vec![false])
+            },
+        );
+        position
+    }
+
+    /// A world or pose change can end a glide before the next physics tick.
+    #[test]
+    fn wind_only_tracks_airborne_gliding_in_the_active_world() {
+        let position = [0.0, 64.0, 0.0];
+        let world =
+            ClientWorld::with_stream(chunk_pipeline::WorldStream::new(protocol::WorldBootstrap {
+                dimension: 0,
+                local_player_runtime_id: 1,
+                local_player_unique_id: 1,
+                player_position: position,
+                world_spawn_position: [0, 64, 0],
+                air_network_id: protocol_ids::SEQUENTIAL_AIR_NETWORK_ID,
+                block_network_ids_are_hashes: false,
+            }));
+        let mut physics = LocalPhysicsController::default();
+        physics.reanchor_network_position(position, 100, false);
+        let frame = physics.advance(
+            simulation_clock::TICK_DURATION * 3,
+            sim::MovementInput::default(),
+            &Air,
+        );
+        let [_, previous, current] = frame.samples.as_slice() else {
+            panic!("expected three falling ticks");
+        };
+        let position = current.position;
+        let dy = position[1] - previous.position[1];
+        assert!(dy < 0.0);
+        let mut app = App::new();
+        app.insert_resource(world)
+            .insert_resource(physics)
+            .init_resource::<AudioEngine>()
+            .add_systems(Update, drive_local_motion);
+        let glide = |app: &mut App, enabled| {
+            let flags = client_world::MovementFlagUpdate {
+                gliding: Some(enabled),
+                ..Default::default()
+            };
+            let mut physics = app.world_mut().resource_mut::<LocalPhysicsController>();
+            assert_eq!(physics.apply_server_movement_flags(0, flags), None);
+        };
+        assert_eq!(wind_position(&mut app), None);
+        glide(&mut app, true);
+        assert_eq!(wind_position(&mut app), Some(position));
+        let flight = elytra_motion(
+            app.world().resource::<ClientWorld>(),
+            app.world().resource::<LocalPhysicsController>(),
+        )
+        .unwrap();
+        assert_eq!(flight.displacement, [0.0, dy, 0.0]);
+        glide(&mut app, false);
+        assert_eq!(wind_position(&mut app), None);
+        glide(&mut app, true);
+        for on_ground in [true, false] {
+            app.world_mut()
+                .resource_mut::<LocalPhysicsController>()
+                .apply_server_actor_position(position, Some(on_ground));
+            assert_eq!(wind_position(&mut app), (!on_ground).then_some(position));
+        }
+        app.world_mut()
+            .resource_mut::<ClientWorld>()
+            .session_mut()
+            .dimension_transfer
+            .begin(
+                1,
+                1,
+                protocol::ChangeDimensionEvent {
+                    dimension: 1,
+                    ..Default::default()
+                },
+                1,
+                true,
+                std::time::Duration::ZERO,
+            );
+        assert_eq!(wind_position(&mut app), None);
+        drop(app.world_mut().resource_mut::<ClientWorld>().end_session());
+        assert_eq!(wind_position(&mut app), None);
+    }
+
     /// Audio is timed inside its own systems; a span opened around the chain also counted every
     /// system the single-threaded executor ran between its first and last system.
     #[test]

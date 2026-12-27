@@ -25,16 +25,30 @@ pub const MAX_BYTES: usize = 1024 * 1024;
 /// Interaction-box inflation when an actor has no constructor override.
 pub const DEFAULT_ACTOR_PICK_RADIUS: f32 = 0.1;
 
-/// Behavior component key for NPC interactions, independent of the actor's identity.
-pub const NPC_COMPONENT_IDENTIFIER: &str = "minecraft:npc";
-/// Behavior component key for tripod-camera interactions, independent of the actor's identity.
-pub const TRIPOD_CAMERA_COMPONENT_IDENTIFIER: &str = "minecraft:tripod_camera";
 /// The actor type whose native renderer draws its synced carried block.
 pub const ENDERMAN_IDENTIFIER: &str = "minecraft:enderman";
 /// The actor type whose native renderer draws a carved pumpkin on its head until sheared.
 pub const SNOW_GOLEM_IDENTIFIER: &str = "minecraft:snow_golem";
 /// The actor type whose movement flags select its native animation state.
 pub const OCELOT_IDENTIFIER: &str = "minecraft:ocelot";
+
+/// How an actor's native class answers a use on it before the server does.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+pub enum ActorUseResolver {
+    /// An unverified class, which takes the base rule.
+    #[default]
+    Unresolved,
+    /// Only the server's offer or a name tag interacts; otherwise the held item is used.
+    Base,
+    /// The base rule, but the held item is never used on the actor.
+    PreventDefault,
+    /// `PreventDefault`, and a sleeping actor always interacts.
+    Villager,
+    /// The base rule without the server's offer.
+    Piglin,
+    /// The base rule, but levels older than 1.21.90 always interact.
+    LeashKnot,
+}
 
 /// Native behavior families used by class-specific actor consumers.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Deserialize, Serialize)]
@@ -68,6 +82,7 @@ pub enum NativeEntityClass {
     Shulker,
     ThrownTrident,
     HappyGhast,
+    Wither,
 }
 
 impl NativeEntityClass {
@@ -141,7 +156,7 @@ impl ShadowRadius {
 #[serde(deny_unknown_fields)]
 pub struct EntityFact {
     pub native_class: NativeEntityClass,
-    pub actor_use_resolver: crate::entity::offered_use::ActorUseResolver,
+    pub actor_use_resolver: ActorUseResolver,
     /// Stable within this carrier's sorted constructor inventory; zero is unresolved.
     pub class_key: u16,
     pub shadow: ShadowRadius,
@@ -190,6 +205,14 @@ impl Default for EntityFact {
     }
 }
 
+impl EntityFact {
+    /// Matches the native Wither constructor, including custom actors admitted with that base.
+    #[must_use]
+    pub fn is_wither(&self) -> bool {
+        self.native_class == NativeEntityClass::Wither
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityFactRecord {
@@ -227,7 +250,7 @@ impl EntityFacts {
         if <[u8; 32]>::from(Sha256::digest(payload)).as_slice() != hash {
             return Err(bad());
         }
-        let facts: Self = serde_json::from_slice(&payload[MAGIC.len()..]).map_err(|_| bad())?;
+        let mut facts: Self = serde_json::from_slice(&payload[MAGIC.len()..]).map_err(|_| bad())?;
         if facts.protocol != protocol
             || facts.records.is_empty()
             || facts.records.len() > u16::MAX as usize
@@ -266,6 +289,13 @@ impl EntityFacts {
         {
             return Err(bad());
         }
+        for record in &mut facts.records {
+            if record.identifier.as_ref() == super::VanillaEntity::Wither.identifier() {
+                record.fact.native_class = NativeEntityClass::Wither;
+            } else if record.fact.is_wither() {
+                return Err(bad());
+            }
+        }
         Ok(facts)
     }
     /// Rejects corrupt or stale bytes that differ from this build's pinned carrier.
@@ -282,12 +312,22 @@ impl EntityFacts {
 
     /// Encodes deterministic compiler output and validates it using the runtime reader.
     pub fn encode(&self) -> Result<Vec<u8>, AssetError> {
-        let mut bytes = MAGIC.to_vec();
-        bytes.extend(
-            serde_json::to_vec(self).map_err(|e| AssetError::InvalidCompiledAssets {
+        // EFACT001 represents the Wither constructor as Ordinary and binds its class on load.
+        let mut carrier = Self {
+            records: self.records.clone(),
+            ..*self
+        };
+        for record in &mut carrier.records {
+            if record.fact.is_wither() {
+                record.fact.native_class = NativeEntityClass::Ordinary;
+            }
+        }
+        let payload =
+            serde_json::to_vec(&carrier).map_err(|e| AssetError::InvalidCompiledAssets {
                 detail: e.to_string().into(),
-            })?,
-        );
+            })?;
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend(payload);
         bytes.extend_from_slice(&Sha256::digest(&bytes));
         Self::decode(&bytes, self.protocol)?;
         Ok(bytes)

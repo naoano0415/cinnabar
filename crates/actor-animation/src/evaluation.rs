@@ -12,6 +12,7 @@ pub(super) mod selection_work;
 mod vm;
 pub(super) use observed::ObservedInputs;
 mod owner_variables;
+pub(super) mod parent_setup;
 mod presentation;
 pub(super) mod variables;
 
@@ -85,12 +86,14 @@ pub(super) struct VariableLayout {
     strings: Box<[Arc<str>]>,
     clip_reads: Vec<Box<[u32]>>,
     clip_inputs: Vec<PresentationReads>,
-    controller_inputs: Vec<PresentationReads>,
+    state_inputs: Vec<PresentationReads>,
     presentation_symbols: Vec<PresentationReads>,
     expression_inputs: Vec<PresentationReads>,
-    /// Pure numeric plans bound to this catalog's immutable bytecode and variable slots.
+    /// Numeric plans bound to this catalog's immutable bytecode and variable slots.
     numeric: Vec<Option<numeric::Program>>,
     pub(super) engine: EngineSlots,
+    pub(super) blink_controller: Option<usize>,
+    owner_slots: std::sync::OnceLock<owner_variables::OwnerSlots>,
     /// Immutable analysis cached only for this finalized layout and its exact catalog.
     pub(super) plans: rig_plans::RigPlans,
 }
@@ -118,7 +121,7 @@ pub(super) struct EngineSlots {
     pub(super) is_holding_right: Option<usize>,
     pub(super) is_holding_left: Option<usize>,
     pub(super) is_sneaking: Option<usize>,
-    pub(super) chest_layer_visible: Option<usize>,
+    pub(super) armor_layers: [Option<usize>; 4],
     pub(super) is_blocking: Option<usize>,
     /// The native brandish pose and the charge it raises the held spear by.
     pub(super) is_brandishing_spear: Option<usize>,
@@ -236,10 +239,12 @@ impl VariableLayout {
                 .collect(),
             clip_reads: Vec::new(),
             clip_inputs: Vec::new(),
-            controller_inputs: Vec::new(),
+            state_inputs: Vec::new(),
             presentation_symbols: Vec::new(),
             expression_inputs: Vec::new(),
             numeric: Vec::new(),
+            blink_controller: None,
+            owner_slots: Default::default(),
             engine: EngineSlots {
                 seeded: SEEDED_VARIABLES
                     .iter()
@@ -251,7 +256,13 @@ impl VariableLayout {
                 is_holding_right: slot(V::IsHoldingRight.name()),
                 is_holding_left: slot(V::IsHoldingLeft.name()),
                 is_sneaking: slot(V::IsSneaking.name()),
-                chest_layer_visible: slot(V::ChestLayerVisible.name()),
+                armor_layers: [
+                    V::HelmetLayerVisible,
+                    V::ChestLayerVisible,
+                    V::LegLayerVisible,
+                    V::BootLayerVisible,
+                ]
+                .map(|variable| slot(variable.name())),
                 is_blocking: slot(V::IsBlocking.name()),
                 is_brandishing_spear: slot(V::IsBrandishingSpear.name()),
                 charge_amount: slot(V::ChargeAmount.name()),
@@ -336,7 +347,10 @@ pub struct ActorAnimationVariables<'a> {
     anim_tick: u64,
     input: Option<ActorTickInput>,
     item_context: Option<&'a ActorTickContext>,
-    complete_spear: bool,
+    /// The owner's rig and its catalog layout, which sample its spear pose between ticks.
+    rig: Option<(&'a VariableLayout, &'a ActorRigState)>,
+    /// Where the owner's tick scripts started; absent for a rig that samples no frames.
+    tick_start: Option<&'a render_frame::motion_endpoint::MotionEndpointState>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -423,6 +437,7 @@ pub(super) struct Evaluator<'a> {
     pub(super) actor: &'a dyn AnimatedActor,
     pub(super) input: &'a ActorTickInput,
     pub(super) context: &'a ActorTickContext,
+    pub(super) frame: Option<query::FrameInputs>,
     pub(super) anim_tick: u64,
     /// The clip clock while its time expression or bone channels are evaluated.
     pub(super) anim_time: Option<f32>,
@@ -435,6 +450,8 @@ pub(super) struct Evaluator<'a> {
     pub(super) finished: (bool, bool),
     /// Seconds since the controller state being evaluated was entered.
     pub(super) state_time: f32,
+    /// Rest pivots that replace the posed skeleton's.
+    pub(super) rest_pivots: Option<&'a rest_pivots::RestPivots>,
     /// The posed skeleton's bones and lowercase names, for bone queries.
     pub(super) bones: &'a [RuntimeBone],
     pub(super) bone_names: &'a [Box<str>],
@@ -443,6 +460,11 @@ pub(super) struct Evaluator<'a> {
 }
 
 impl Evaluator<'_> {
+    /// Overrides only presentation inputs, leaving equipment and world facts borrowed.
+    pub(super) fn frame_inputs(&self) -> query::FrameInputs {
+        self.frame.unwrap_or_else(|| self.context.into())
+    }
+
     /// Sets the elapsed time seen by expressions in one controller state.
     pub(super) fn for_controller_state(self, entered_tick: u64) -> Self {
         Self {
@@ -531,7 +553,7 @@ impl Evaluator<'_> {
     }
 
     /// The literal's value, sharing the layout's interned copy instead of allocating one.
-    fn string(&self, symbol: u32) -> Result<Arc<str>, EvalError> {
+    pub(super) fn string(&self, symbol: u32) -> Result<Arc<str>, EvalError> {
         let identifier = self
             .symbols()
             .get(symbol as usize)
@@ -591,10 +613,11 @@ impl Evaluator<'_> {
             life_tick: self.life_tick,
             finished: self.finished,
             state_time: self.state_time,
+            rest_pivots: self.rest_pivots,
             bones: self.bones,
             bone_names: self.bone_names,
         };
-        query::query(&inputs, binding, arguments)
+        query::query_at(&inputs, binding, arguments, self.frame_inputs())
     }
 
     /// Selects a collection item; indices wrap past the end and clamp below zero.

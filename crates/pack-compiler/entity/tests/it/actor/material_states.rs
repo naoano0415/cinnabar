@@ -46,6 +46,10 @@ pub(super) fn summary(render: &EntityRenderData, layer: &EntityRenderLayer) -> V
             definition.depth_func == EntityMaterialCompare::Equal,
         ),
         (
+            "depth_less_equal",
+            definition.depth_func == EntityMaterialCompare::LessEqual,
+        ),
+        (
             "disable_alpha_write",
             definition.has_state(State::DisableAlphaWrite),
         ),
@@ -533,8 +537,31 @@ fn always_passing_depth_function_is_inherited_and_restored_by_less_equal() {
     );
     assert_eq!(
         state("fixture_marker_tested", Some(&definitions)),
-        json!({"alpha_test":false,"cull":true,"blend":false,"depth_write":true})
+        json!({"alpha_test":false,"cull":true,"blend":false,"depth_write":true,
+            "depth_less_equal":true})
     );
+}
+
+/// Only the materials whose mobs stack textures on one model draw over an equal depth.
+#[test]
+fn layers_at_an_equal_depth_draw_over_the_first_only_where_the_material_says_so() {
+    for (material, over) in [
+        ("entity", false),
+        ("entity_alphatest", false),
+        ("entity_beam_additive", false),
+        ("pig", false),
+        ("iron_golem", true),
+        ("villager_v2", true),
+        ("villager_v2_masked", true),
+        ("zombie_villager_v2", true),
+        ("zombie_villager_v2_masked", true),
+    ] {
+        assert_eq!(
+            state(material, None)["depth_less_equal"] == true,
+            over,
+            "{material}"
+        );
+    }
 }
 
 #[test]
@@ -609,6 +636,7 @@ fn generated_materials_reach_the_carrier_without_fallback() {
             ("disable_overlay", native.disable_overlay),
             ("depth_always", native.depth_always),
             ("depth_equal", native.depth_equal && !native.depth_always),
+            ("depth_less_equal", native.depth_less_equal),
             ("disable_alpha_write", native.disable_alpha_write),
             ("disable_color_write", native.disable_color_write),
             (
@@ -651,10 +679,61 @@ fn ordinary_aliases_keep_cutouts_and_one_sided_limbs() {
         state("axolotl_limbs", None),
         json!({"alpha_test":true,"cull":true,"blend":false,"depth_write":true})
     );
-    assert_eq!(
-        state("wither_boss_armor", None),
-        json!({"alpha_test":false,"cull":false,"blend":true,"depth_write":true,"additive":true,"disable_overlay":true})
+}
+
+#[test]
+fn wither_armor_adds_both_passes_at_the_same_depth() {
+    let fixture = pack(0, "wither_boss_armor", false);
+    let root = fixture.path();
+    let path = root.join("entity/example.entity.json");
+    let mut entity: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    entity["minecraft:client_entity"]["description"]["render_controllers"] = json!([
+        {"controller.render.white": "query.is_shield_powered"},
+        {"controller.render.blue": "query.is_shield_powered"}
+    ]);
+    std::fs::write(path, serde_json::to_vec(&entity).unwrap()).unwrap();
+    let pass = |red| {
+        json!({
+            "geometry":"Geometry.default", "materials":[{"*":"Material.default"}],
+            "textures":["Texture.default"], "color":{"r":red, "g":red, "b":1}
+        })
+    };
+    let controllers = json!({"format_version":"1.8.0", "render_controllers":{
+        "controller.render.white":pass(1), "controller.render.blue":pass(0)
+    }});
+    write(
+        root,
+        "render_controllers/example.json",
+        &serde_json::to_vec(&controllers).unwrap(),
     );
+    let compiled = pack_entity_compiler::compile_entity_assets(root, MANIFEST).unwrap();
+    let bytes = assets::encode_entity_blob(&compiled).unwrap();
+    let runtime = assets::RuntimeEntityAssets::decode(&bytes).unwrap();
+    let render = runtime.render_data();
+    assert_eq!(render.layers.len(), 2);
+    assert_eq!(
+        runtime.molang_expressions(),
+        compiled.molang_expressions.as_ref()
+    );
+    assert_eq!(runtime.molang_ops(), compiled.molang_ops.as_ref());
+    assert_eq!(runtime.molang_symbols(), compiled.molang_symbols.as_ref());
+    for (layer, red) in render.layers.iter().zip([1.0, 0.0]) {
+        let color = layer.color.unwrap().map(|index| {
+            selector_value(&compiled, index, &|_| panic!("expected a literal channel"))
+        });
+        assert_eq!(color, [red, red, 1.0, 1.0]);
+        for powered in [0.0, 1.0] {
+            let visible = selector_value(&compiled, layer.condition.unwrap(), &|name| {
+                assert_eq!(name, "query.is_shield_powered");
+                powered
+            });
+            assert_eq!(visible, powered);
+        }
+        assert_eq!(
+            summary(render, layer),
+            json!({"alpha_test":false,"cull":false,"blend":true,"depth_write":true,"additive":true,"disable_overlay":true,"depth_less_equal":true})
+        );
+    }
 }
 
 #[test]
@@ -673,7 +752,7 @@ fn depth_and_channel_write_states_inherit_and_reset_independently() {
     }
     assert_eq!(
         state("fixture_removed", Some(&definitions)),
-        json!({"alpha_test":false,"cull":true,"blend":false,"depth_write":true})
+        json!({"alpha_test":false,"cull":true,"blend":false,"depth_write":true,"depth_less_equal":true})
     );
     assert_eq!(
         state("fixture_replaced", Some(&definitions)),

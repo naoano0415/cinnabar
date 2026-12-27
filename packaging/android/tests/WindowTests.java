@@ -2,13 +2,17 @@ package app.cinnabar.windowtests;
 
 import android.app.AlertDialog;
 import android.app.Instrumentation;
+import android.content.ClipData;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
+import android.net.Uri;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import android.os.Bundle;
 import android.view.DisplayCutout;
+import android.view.RoundedCorner;
 import android.view.WindowInsets;
 import java.util.Arrays;
 import java.util.Collections;
@@ -29,7 +33,9 @@ public final class WindowTests extends Instrumentation {
     @Override public void onStart() {
         Bundle results = new Bundle();
         try {
+            pickerRejectsOversizedSelectionsBeforeCopying();
             cutoutInsetsPreserveKeyboardOverlap();
+            if (android.os.Build.VERSION.SDK_INT >= 31) roundedCornersProtectMenuEdges();
             Intent launch = new Intent(getTargetContext(), WindowActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             activity = (WindowActivity) startActivitySync(launch);
@@ -81,6 +87,28 @@ public final class WindowTests extends Instrumentation {
         }
     }
 
+    /** A provider may return more documents than the importer can use. */
+    private void pickerRejectsOversizedSelectionsBeforeCopying() throws IOException {
+        Uri image = Uri.parse("content://fixture/robot.png");
+        Uri model = Uri.parse("content://fixture/robot.geo.json");
+        ClipData clip = ClipData.newRawUri("files", image);
+        clip.addItem(new ClipData.Item(model));
+        Intent data = new Intent();
+        data.setClipData(clip);
+        if (!FilePicker.documents(data, 2).equals(Arrays.asList(image, model))) {
+            throw new AssertionError("the pair must stay intact");
+        }
+        clip.addItem(new ClipData.Item(image));
+        data.setClipData(clip);
+        if (FilePicker.documents(data, -1).size() != 3) {
+            throw new AssertionError("unbounded pack picks must keep every document");
+        }
+        try {
+            FilePicker.documents(data, 2);
+            throw new AssertionError("an oversized batch must fail before staging");
+        } catch (IOException expected) { }
+    }
+
     /** Exercises the production geometry path without requiring a physically notched screen. */
     private void cutoutInsetsPreserveKeyboardOverlap() {
         WindowInsets left = new WindowInsets.Builder().setDisplayCutout(
@@ -95,9 +123,29 @@ public final class WindowTests extends Instrumentation {
         checkInsets(new WindowInsets.Builder().build(), 0, new int[4]);
     }
 
+    /** Verifies corner-only windows, asymmetric window bounds and overlapping obstructions. */
+    private void roundedCornersProtectMenuEdges() {
+        WindowInsets.Builder builder = new WindowInsets.Builder()
+                .setRoundedCorner(RoundedCorner.POSITION_TOP_LEFT,
+                        new RoundedCorner(RoundedCorner.POSITION_TOP_LEFT, 100, 100, 100))
+                .setRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT,
+                        new RoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT, 50, 965, 450));
+        checkInsets(builder.build(), 0, new int[] {30, 30, 0, 15});
+        // Insets for a smaller window can arrive before the decor has resized.
+        builder.setRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT,
+                new RoundedCorner(RoundedCorner.POSITION_TOP_RIGHT, 80, 620, 80));
+        builder.setRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT,
+                new RoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT, 60, 60, 240));
+        builder.setRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT,
+                new RoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT, 0, 0, 0));
+        checkInsets(builder.build(), 0, new int[] {30, 30, 24, 18});
+        builder.setDisplayCutout(new DisplayCutout(new Rect(96, 0, 0, 12), Collections.emptyList()));
+        checkInsets(builder.build(), 360, new int[] {96, 30, 24, 360});
+    }
+
     /** Checks that cutouts and bottom obstructions combine without double-counting overlap. */
     private void checkInsets(WindowInsets insets, int bottom, int[] expected) {
-        int[] actual = WindowGeometry.safeAreaInsetsPixels(insets, bottom);
+        int[] actual = WindowGeometry.safeAreaInsetsPixels(insets, 1000, 500, bottom);
         if (!Arrays.equals(actual, expected)) {
             throw new AssertionError("safe area: " + Arrays.toString(actual)
                     + ", expected " + Arrays.toString(expected));

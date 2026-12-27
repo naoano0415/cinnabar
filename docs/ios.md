@@ -31,8 +31,8 @@ Pinned values (bundle id, deployment target, Xcode version) live in
 
 ## Add your assets
 
-The IPA carries no Mojang-derived files. Compile the carriers on your own computer, then copy
-them and the vanilla resource pack into the IPA:
+The IPA carries no game art, audio or pack files. Compile the carriers on your own computer,
+then copy them and the vanilla resource pack into the IPA.
 
 ```sh
 make assets
@@ -41,6 +41,21 @@ python packaging/ios/add-assets.py path/to/Cinnabar-<version>-unsigned.ipa
 
 This writes `Cinnabar-<version>-assets.ipa` beside the input (`--out` picks another path,
 `--local` another `.local` directory). The assets stay on your machine and device.
+
+Run both from the IPA's own commit, listed at the start of `client.log`. If world data fails to
+load after the menu opens, the menu stays available but joins are blocked. Check the
+`World startup failed` line, rebuild the assets and sideload the corrected IPA.
+
+### Recover a missing carrier
+
+If `client.log` reports a missing atmosphere carrier, install the `-assets.ipa` made above.
+The unsigned download alone has no game assets and iOS cannot build them on first launch.
+
+To keep an existing installation, extract your `-assets.ipa` as a zip and copy
+`Payload/Cinnabar.app/local/assets` into the app's `Documents/data` folder. In LiveContainer,
+open the **data folder** of the selected Cinnabar container. Check that
+`Documents/data/assets/compiled` contains the carriers, then relaunch. A complete bundle
+takes priority. The app reads the carriers and vanilla pack from one location.
 
 ## Sideload from Windows
 
@@ -62,6 +77,9 @@ the App ID, later installs keep it; `isideload`'s `install_app` turns it on when
 
 ## Logs and configuration
 
+For frame drops, open **Settings > General** and scroll to **Advanced**. Tap **Copy** beside
+**Copy performance report**, then paste the result into your bug report.
+
 The app's `Documents` folder appears in the Files app under **On My iPhone > Cinnabar**. Logs are
 in `data/logs`, settings and `servers.json` in `config`. Include the newest log when reporting a
 problem. The build includes the experimental Java shader-pack renderer: drop a pack's zip into
@@ -70,17 +88,28 @@ resolution, so a heavy pack is GPU-bound on a phone; its lower quality profiles 
 
 ## Controls
 
+Under **Settings > Touch**, enable **Tap to toggle sprint** or **Tap to toggle crouch**
+to keep that button pressed until you tap it again. Both default to hold. Sprint also ends
+when you lift your finger off the stick or open a screen. Crouch stays hold-only in water
+and while flying, and tapping it to leave a mount doesn't turn it on. If **Always Sprint**
+is on, you can still sprint automatically with the sprint button off.
+
 The same on-screen touch controls as on Android: the stick moves, dragging elsewhere turns,
-and the buttons jump, sneak, sprint, attack, use, pause and open the inventory. Menu fields and chat
-use the space above the docked keyboard. Tap outside a field to dismiss the keyboard. In chat,
+and the buttons jump, sneak, sprint, attack, use, pause and open the inventory. Menu controls
+stay inside the screen's safe area, clear of rounded corners and display cutouts. Menu fields
+and chat use the space above the docked keyboard. Tap outside a field to dismiss the keyboard. In chat,
 Return sends the message and closes chat. Tap the background or a plain message to
 return to gameplay and keep the draft for the next time you open chat. The command shortcut
 resumes a command draft or starts a new command with `/`. A Bluetooth keyboard and mouse work
 only as far as winit's UIKit backend delivers their input.
 
+**Settings > Touch** has the same layout slots, editor and Restore action.
+Take a device screenshot from **Share** to include the code. Enter a friend's
+code with the keyboard, then tap **Preview** and **Apply**.
+
 ## Not supported
 
 - Local worlds, mods and anything that needs JIT or a second process.
-- Preparing assets on the device: inject them with `add-assets.py` before sideloading.
+- Compiling assets on the device. [Add your assets](#add-your-assets) from a computer.
 - The crash monitor and native crash dumps; Rust panics still write crash folders.
-- Clipboard.
+- Clipboard access in text fields.

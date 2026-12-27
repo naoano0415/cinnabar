@@ -201,6 +201,7 @@ impl WorldActorFlames {
                     [0.0, vertical, 0.0, y],
                     [-sin * horizontal, 0.0, cos * horizontal, z + cos * depth],
                 ],
+                position_remainder: body.position_remainder,
                 material: ActorMaterial {
                     state: Some(assets::EntityRenderMaterialState {
                         alpha_test: true,
@@ -220,7 +221,7 @@ impl WorldActorFlames {
                 uv_anim: render_model::IDENTITY_UV_ANIM,
                 light: 0,
             };
-            batch.artwork.insert(identity, artwork);
+            batch.artwork.push(identity, Some(artwork));
             batch.submissions.push(submission);
         }
     }

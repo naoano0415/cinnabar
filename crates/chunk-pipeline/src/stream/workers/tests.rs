@@ -20,6 +20,49 @@ fn cooperative_retirement_drops_allocations_without_worker_threads() {
     assert!(!run_one(&pool.shared, now, &mut scratch));
 }
 
+/// Far tiles wait on the summary lane, so near-terrain work always goes first.
+#[test]
+fn far_tiles_build_on_the_summary_lane() {
+    use far_terrain::{ColumnPos, ColumnSummary, FarTiles, NearMask, SummaryStore, TileView};
+    let pool = WorldPool {
+        shared: Arc::default(),
+        size: PoolSize {
+            foreground: 0,
+            background: 0,
+        },
+    };
+    let (queue, builds) = crossbeam_channel::unbounded();
+    let mut tiles = FarTiles::new(1, move |build| {
+        let _ = queue.send(build);
+    });
+    // Inside its tile, so no neighbour's build needs it.
+    let column = ColumnPos::new(6, 2);
+    let mut store = SummaryStore::new(usize::MAX);
+    store.admit(column, &ColumnSummary::default());
+    let mask = NearMask::around([0, 0], 12, 2, []);
+    tiles.set_view(TileView::around([0, 0], &mask, 2, 12));
+    let started = std::time::Instant::now();
+    let build = (0..1000)
+        .find_map(|_| {
+            tiles.update(&mut store, started);
+            builds.try_recv().ok()
+        })
+        .expect("the column's tile is dispatched");
+    super::super::far_summaries::spawn_tile_build(&pool, build);
+    assert!(!pool.near_work_pending(), "summaries are far work");
+    {
+        let queues = pool.shared.lock();
+        assert_eq!(queues.summary.len(), 1);
+        assert!(queues.mesh.is_empty() && queues.decode.is_empty() && queues.light.is_empty());
+    }
+    tiles.update(&mut store, started);
+    assert!(!tiles.ready(column), "only the lane's worker builds it");
+    let mut scratch = WorkerScratch::default();
+    assert!(run_one(&pool.shared, Moment::default(), &mut scratch));
+    tiles.update(&mut store, started);
+    assert!(tiles.ready(column));
+}
+
 /// The world pool leaves the frame its headroom at every size, without dropping below the
 /// threads streaming needs to progress.
 #[test]
@@ -186,7 +229,8 @@ fn only_light_and_summary_jobs_run_below_frame_priority() {
         .urgent
         .push_back((Lane::Light, Box::new(move |_| order_tx.send(None).unwrap())));
     let mut taken = Vec::new();
-    while let Some(Taken { job, below_frame }) = queues.take(true, Moment::default()) {
+    while let Some(Taken { job, below_frame }) = queues.take(Worker::Background, Moment::default())
+    {
         job(&mut WorkerScratch::default());
         taken.push((order_rx.try_recv().unwrap(), below_frame));
     }
@@ -202,9 +246,13 @@ fn only_light_and_summary_jobs_run_below_frame_priority() {
     );
 }
 
-/// Windows priorities are strict, so decode or mesh on a lowered background worker would wait
-/// behind every busy normal-priority thread; only light and summaries run lowered there.
-#[cfg(windows)]
+/// A shared background worker must never carry a priority penalty into streaming jobs.
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos"
+))]
 #[test]
 fn background_workers_run_mesh_decode_and_urgent_work_at_normal_priority() {
     const JOBS: usize = 32;
@@ -229,7 +277,7 @@ fn background_workers_run_mesh_decode_and_urgent_work_at_normal_priority() {
 }
 
 /// Pushes `queued` lanes at `queued_at` and drains them at `now` in worker order.
-fn take_order(background: bool, queued: &[Lane], queued_at: Moment, now: Moment) -> Vec<Lane> {
+fn take_order(worker: Worker, queued: &[Lane], queued_at: Moment, now: Moment) -> Vec<Lane> {
     let mut queues = Queues::default();
     let (order_tx, order_rx) = crossbeam_channel::unbounded();
     for &lane in queued {
@@ -240,13 +288,13 @@ fn take_order(background: bool, queued: &[Lane], queued_at: Moment, now: Moment)
             Box::new(move |_| order.send(lane).unwrap()),
         );
     }
-    while let Some(Taken { job, .. }) = queues.take(background, now) {
+    while let Some(Taken { job, .. }) = queues.take(worker, now) {
         job(&mut WorkerScratch::default());
     }
     order_rx.try_iter().collect()
 }
 
-/// Fresh work runs mesh, then decode, then light; foreground workers never take light.
+/// Only one worker prefers fresh light. The rest keep mesh and decode priority.
 #[test]
 fn fresh_work_follows_lane_priority() {
     let queued = [
@@ -258,7 +306,17 @@ fn fresh_work_follows_lane_priority() {
     ];
     let at = Moment::default();
     assert_eq!(
-        take_order(true, &queued, at, at),
+        take_order(Worker::LightFirst, &queued, at, at),
+        [
+            Lane::Light,
+            Lane::Mesh,
+            Lane::Mesh,
+            Lane::Decode,
+            Lane::Summary
+        ]
+    );
+    assert_eq!(
+        take_order(Worker::Background, &queued, at, at),
         [
             Lane::Mesh,
             Lane::Mesh,
@@ -268,7 +326,7 @@ fn fresh_work_follows_lane_priority() {
         ]
     );
     assert_eq!(
-        take_order(false, &queued, at, at),
+        take_order(Worker::Foreground, &queued, at, at),
         [Lane::Mesh, Lane::Mesh, Lane::Decode]
     );
 }
@@ -286,7 +344,7 @@ fn overdue_lower_lanes_jump_a_mesh_flood() {
     let at = Moment::default();
     let decode_late = at.checked_add(DECODE_MAX_WAIT).unwrap();
     assert_eq!(
-        take_order(true, &queued, at, decode_late),
+        take_order(Worker::Background, &queued, at, decode_late),
         [
             Lane::Decode,
             Lane::Mesh,
@@ -297,7 +355,7 @@ fn overdue_lower_lanes_jump_a_mesh_flood() {
     );
     let light_late = at.checked_add(LIGHT_MAX_WAIT).unwrap();
     assert_eq!(
-        take_order(true, &queued, at, light_late),
+        take_order(Worker::Background, &queued, at, light_late),
         [
             Lane::Light,
             Lane::Decode,
@@ -307,39 +365,49 @@ fn overdue_lower_lanes_jump_a_mesh_flood() {
         ]
     );
     assert_eq!(
-        take_order(false, &queued, at, light_late),
+        take_order(Worker::Foreground, &queued, at, light_late),
         [Lane::Decode, Lane::Mesh, Lane::Mesh]
     );
 }
 
-/// A batch becomes visible together while each job retains the pool's lane ordering.
+/// A mesh or decode batch signals near work from publication until the last job is taken.
 #[test]
 fn dispatch_batch_publishes_independent_jobs_together() {
-    let pool = WorldPool {
-        shared: Arc::default(),
-        size: PoolSize {
-            foreground: 0,
-            background: 0,
-        },
-    };
-    let (done, completed) = crossbeam_channel::unbounded();
-    let mut batch = pool.batch(Lane::Mesh);
-    for index in 0..16 {
-        let done = done.clone();
-        batch.spawn(false, move || done.send(index).unwrap());
+    const JOBS: usize = 16;
+    for lane in [Lane::Mesh, Lane::Decode] {
+        let pool = WorldPool {
+            shared: Arc::default(),
+            size: PoolSize {
+                foreground: 0,
+                background: 0,
+            },
+        };
+        let (done, completed) = crossbeam_channel::unbounded();
+        let mut batch = pool.batch(lane);
+        for index in 0..JOBS {
+            let done = done.clone();
+            batch.spawn(false, move || done.send(index).unwrap());
+        }
+        assert!(pool.shared.lock().queue(lane).is_empty());
+        assert!(!pool.near_work_pending());
+        drop(batch);
+        assert_eq!(pool.shared.lock().queue(lane).len(), JOBS);
+        let mut scratch = WorkerScratch::default();
+        for _ in 0..JOBS {
+            assert!(pool.near_work_pending(), "{lane:?} must pace far builds");
+            let taken = pool
+                .shared
+                .lock()
+                .take(Worker::Foreground, Moment::default())
+                .unwrap();
+            (taken.job)(&mut scratch);
+        }
+        assert!(!pool.near_work_pending());
+        assert_eq!(
+            completed.try_iter().collect::<Vec<_>>(),
+            (0..JOBS).collect::<Vec<_>>()
+        );
     }
-    assert!(pool.shared.lock().mesh.is_empty());
-    drop(batch);
-    let mut queues = pool.shared.lock();
-    assert_eq!(queues.mesh.len(), 16);
-    let mut scratch = WorkerScratch::default();
-    while let Some(Taken { job, .. }) = queues.take(false, Moment::default()) {
-        job(&mut scratch);
-    }
-    assert_eq!(
-        completed.try_iter().collect::<Vec<_>>(),
-        (0..16).collect::<Vec<_>>()
-    );
 }
 
 /// Work on the borrowed world cores runs as wide as the world pool, below frame priority, so a
@@ -431,7 +499,7 @@ fn summaries_never_jump_urgent_or_near_work() {
     ));
     let now = oldest.checked_add(Duration::from_secs(3600)).unwrap();
     let mut scratch = WorkerScratch::default();
-    while let Some(Taken { job, .. }) = queues.take(false, now) {
+    while let Some(Taken { job, .. }) = queues.take(Worker::Foreground, now) {
         job(&mut scratch);
     }
     assert_eq!(
@@ -439,7 +507,7 @@ fn summaries_never_jump_urgent_or_near_work() {
         [Lane::Mesh, Lane::Decode, Lane::Mesh]
     );
     assert_eq!(queues.summary.len(), 1);
-    while let Some(Taken { job, .. }) = queues.take(true, now) {
+    while let Some(Taken { job, .. }) = queues.take(Worker::Background, now) {
         job(&mut scratch);
     }
     assert_eq!(
@@ -462,7 +530,7 @@ fn summary_submission_wakes_background_waiters() {
     let (waiting, entered) = crossbeam_channel::unbounded();
     let (done, completed) = crossbeam_channel::unbounded();
     std::thread::scope(|scope| {
-        for background in [false, true] {
+        for worker in [Worker::Foreground, Worker::Background] {
             let shared = &pool.shared;
             let waiting = waiting.clone();
             scope.spawn(move || {
@@ -472,7 +540,7 @@ fn summary_submission_wakes_background_waiters() {
                     if queues.shutdown {
                         break;
                     }
-                    if let Some(Taken { job, .. }) = queues.take(background, Moment::default()) {
+                    if let Some(Taken { job, .. }) = queues.take(worker, Moment::default()) {
                         drop(queues);
                         job(&mut WorkerScratch::default());
                         queues = shared.lock();
@@ -489,17 +557,6 @@ fn summary_submission_wakes_background_waiters() {
         pool.shared.lock().shutdown = true;
         pool.shared.ready.notify_all();
     });
-}
-
-/// A core cap only ever shrinks the pools; malformed or zero caps keep the machine's count.
-#[test]
-fn core_cap_shrinks_pools_and_ignores_invalid_values() {
-    assert_eq!(capped_cores(12, None), 12);
-    assert_eq!(capped_cores(12, Some("2")), 2);
-    assert_eq!(capped_cores(12, Some(" 4 ")), 4);
-    assert_eq!(capped_cores(4, Some("16")), 4);
-    assert_eq!(capped_cores(12, Some("0")), 12);
-    assert_eq!(capped_cores(12, Some("two")), 12);
 }
 
 /// Idle release uses supplied observations and leaves previously returned geometry intact.

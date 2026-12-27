@@ -3,10 +3,13 @@ package launcher
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/hashimthearab/rust-mcbe/core/authcache"
@@ -52,14 +55,15 @@ func newFixture(t *testing.T, source *authcache.Account) *fixture {
 func TestConnectAndSessionTargetMapTargetsToProxySyntax(t *testing.T) {
 	f := newFixture(t, testAccount())
 	for _, test := range []struct{ kind, value, want string }{
-		{control.TargetRakNet, " play.example.net:19132 ", "play.example.net:19132"},
-		{control.TargetRakNet, "[::1]:19132", "[::1]:19132"},
-		{control.TargetRakNet, "nethernet/jsonrpc/1234567890", "nethernet/jsonrpc/1234567890"},
-		{control.TargetRakNet, " NetherNet/JSONRPC/5db3882f-99fe-4648-97dd-1b55492e1cc9 ", "NetherNet/JSONRPC/5db3882f-99fe-4648-97dd-1b55492e1cc9"},
-		{control.TargetRakNet, "nethernet/http/play.example.net:19132", "nethernet/http/play.example.net:19132"},
-		{control.TargetRakNet, "nethernet/http/[::1]:19132", "nethernet/http/[::1]:19132"},
+		{control.TargetServer, " play.example.net:19132 ", "play.example.net:19132"},
+		{control.TargetServer, "[::1]:19132", "[::1]:19132"},
+		{control.TargetServer, "nethernet/jsonrpc/1234567890", "nethernet/jsonrpc/1234567890"},
+		{control.TargetServer, " NetherNet/JSONRPC/5db3882f-99fe-4648-97dd-1b55492e1cc9 ", "NetherNet/JSONRPC/5db3882f-99fe-4648-97dd-1b55492e1cc9"},
+		{control.TargetServer, "nethernet/http/play.example.net:19132", "nethernet/http/play.example.net:19132"},
+		{control.TargetServer, "nethernet/http/[::1]:19132", "nethernet/http/[::1]:19132"},
 		{control.TargetRealm, "12345", "realm_id/12345"},
 		{control.TargetFriend, "2535428000000000", "friend_xuid/2535428000000000"},
+		{control.TargetLAN, "12345", "lan/12345"},
 	} {
 		if err := f.service.Connect(context.Background(), test.kind, test.value); err != nil {
 			t.Fatalf("Connect(%s, %q) = %v", test.kind, test.value, err)
@@ -75,17 +79,18 @@ func TestConnectAndSessionTargetMapTargetsToProxySyntax(t *testing.T) {
 
 func TestConnectRejectsMalformedTargetsWithoutChangingSelection(t *testing.T) {
 	f := newFixture(t, testAccount())
-	_ = f.service.Connect(context.Background(), control.TargetRakNet, "keep.example:1")
+	_ = f.service.Connect(context.Background(), control.TargetServer, "keep.example:1")
 	for _, test := range []struct{ kind, value string }{
-		{control.TargetRakNet, "no-port"}, {control.TargetRakNet, "host:0"}, {control.TargetRakNet, "host:99999"},
-		{control.TargetRakNet, "a b:1"}, {control.TargetRakNet, ":19132"}, {control.TargetRealm, "0"},
-		{control.TargetRakNet, "nethernet/jsonrpc/"},
-		{control.TargetRakNet, "nethernet/unsupported/1234567890"},
-		{control.TargetRakNet, "nethernet/jsonrpc/not-an-id"},
-		{control.TargetRakNet, "nethernet/jsonrpc/1234567890:19132"},
-		{control.TargetRakNet, "nethernet/http/play.example.net"},
-		{control.TargetRakNet, "nethernet/http/play.example.net:0"},
-		{control.TargetRealm, "abc"}, {control.TargetFriend, "gamertag"}, {"other", "x"},
+		{control.TargetServer, "no-port"}, {control.TargetServer, "host:0"}, {control.TargetServer, "host:99999"},
+		{control.TargetServer, "a b:1"}, {control.TargetServer, ":19132"}, {control.TargetRealm, "0"},
+		{control.TargetServer, "nethernet/jsonrpc/"},
+		{control.TargetServer, "nethernet/unsupported/1234567890"},
+		{control.TargetServer, "nethernet/jsonrpc/not-an-id"},
+		{control.TargetServer, "nethernet/jsonrpc/1234567890:19132"},
+		{control.TargetServer, "nethernet/http/play.example.net"},
+		{control.TargetServer, "nethernet/http/play.example.net:0"},
+		{control.TargetRealm, "abc"}, {control.TargetFriend, "gamertag"}, {control.TargetLAN, "0"},
+		{control.TargetLAN, "host:19132"}, {"other", "x"},
 	} {
 		if err := f.service.Connect(context.Background(), test.kind, test.value); !errors.Is(err, control.ErrInvalidTarget) {
 			t.Fatalf("Connect(%s, %q) = %v, want invalid target", test.kind, test.value, err)
@@ -96,10 +101,21 @@ func TestConnectRejectsMalformedTargetsWithoutChangingSelection(t *testing.T) {
 	}
 }
 
+// A LAN world joins without a Microsoft account, as addressed servers do.
+func TestConnectSelectsLANWorldsSignedOut(t *testing.T) {
+	f := newFixture(t, nil)
+	if err := f.service.Connect(context.Background(), control.TargetLAN, "12345"); err != nil {
+		t.Fatalf("Connect(lan) signed out = %v", err)
+	}
+	if got, _ := f.selector.Target(); got != "lan/12345" {
+		t.Fatalf("selected %q, want lan/12345", got)
+	}
+}
+
 func TestConnectClearsPendingTransfer(t *testing.T) {
 	f := newFixture(t, testAccount())
 	f.store.ObserveTransfer("next", 1)
-	if err := f.service.Connect(context.Background(), control.TargetRakNet, "a.example:1"); err != nil {
+	if err := f.service.Connect(context.Background(), control.TargetServer, "a.example:1"); err != nil {
 		t.Fatal(err)
 	}
 	if f.store.Status().Transfer != nil {
@@ -111,7 +127,7 @@ func TestConnectClearsPendingTransfer(t *testing.T) {
 // follow it, while the shared selection stays as it was.
 func TestSessionTargetClearsPendingTransferWithoutSelecting(t *testing.T) {
 	f := newFixture(t, testAccount())
-	_ = f.service.Connect(context.Background(), control.TargetRakNet, "keep.example:1")
+	_ = f.service.Connect(context.Background(), control.TargetServer, "keep.example:1")
 	if err := f.transfers.Record(proxy.TransferTarget{Host: "b.example", Port: 2}); err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +148,7 @@ func TestSessionTargetClearsPendingTransferWithoutSelecting(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := f.service.SessionTarget(cancelled, control.TargetRakNet, "a.example:1"); err == nil {
+	if _, err := f.service.SessionTarget(cancelled, control.TargetServer, "a.example:1"); err == nil {
 		t.Fatal("a cancelled resolution returned a target")
 	}
 	if _, pending := f.transfers.Pending(); !pending {
@@ -151,8 +167,8 @@ func TestAccountBoundOperationsNeedASession(t *testing.T) {
 	if err := f.service.Connect(context.Background(), control.TargetRealm, "5"); !errors.Is(err, control.ErrSignedOut) {
 		t.Fatalf("realm Connect() = %v", err)
 	}
-	if err := f.service.Connect(context.Background(), control.TargetRakNet, "a.example:1"); err != nil {
-		t.Fatalf("raknet Connect() without account = %v", err)
+	if err := f.service.Connect(context.Background(), control.TargetServer, "a.example:1"); err != nil {
+		t.Fatalf("server Connect() without account = %v", err)
 	}
 }
 
@@ -205,6 +221,35 @@ func TestPublishSignedInIncludesGamertag(t *testing.T) {
 	f.service.PublishSignedIn(context.Background())
 	if got := f.store.Auth(); got.State != control.AuthSignedIn || got.Gamertag != "Steve" {
 		t.Fatalf("auth = %+v", got)
+	}
+}
+
+// A local world waits for its host's XUID, so it is published before the slower gamertag lookup, and
+// a token rotation during a failing lookup must not take it back.
+func TestPublishSignedInNamesTheAccountBeforeItsGamertag(t *testing.T) {
+	const xuid = "2535400000000001"
+	for _, test := range []struct{ name, before, after string }{
+		{"cached token", xuid, xuid},
+		{"first sign-in", "", xuid},
+		{"token rotated during the lookup", xuid, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t, testAccount())
+			known := test.before
+			f.service.cfg.AccountXUID = func(context.Context, *authcache.Account) string { return known }
+			var during control.AuthV1
+			f.service.cfg.Gamertag = func(context.Context, *authcache.Account) (string, error) {
+				during, known = f.store.Auth(), test.after
+				return "", errors.New("Xbox is unreachable")
+			}
+			f.service.PublishSignedIn(context.Background())
+			if during.XUID != test.before {
+				t.Fatalf("auth during the gamertag lookup = %+v, want XUID %q", during, test.before)
+			}
+			if got := f.store.Auth(); got.State != control.AuthSignedIn || got.XUID != xuid {
+				t.Fatalf("auth = %+v", got)
+			}
+		})
 	}
 }
 
@@ -266,18 +311,15 @@ func TestHomeCarriesMessageArtworkURLs(t *testing.T) {
 	}
 }
 
-// A gathering is joined at connect time and its typed assignment picks the transport.
+// A gathering is joined at connect time and its typed assignment picks the signaling.
 func TestConnectJoinsGatheringsAtConnectTime(t *testing.T) {
 	id := uuid.MustParse("5b0f2bd4-8a8e-4a6e-9d3c-0a1b2c3d4e5f")
 	for _, test := range []struct {
 		address gatherings.Address
 		want    string
 	}{
-		// DEFAULT, or no protocol, joins host:port over RakNet without a NetherNet probe.
-		{gatherings.Address{NetworkProtocol: realms.NetworkProtocolDefault, IPv4Address: "203.0.113.7", Port: 19132}, "raknet/203.0.113.7:19132"},
-		{gatherings.Address{IPv4Address: "203.0.113.7", Port: 19132}, "raknet/203.0.113.7:19132"},
 		{gatherings.Address{NetworkProtocol: realms.NetworkProtocolNetherNetJSONRPC, NetherNetID: "1234"}, "nethernet/jsonrpc/1234"},
-		// NETHERNET probes host:port for HTTP signaling, never RakNet; any ID is unused.
+		// NETHERNET probes host:port for HTTP signaling; any ID is unused.
 		{gatherings.Address{NetworkProtocol: realms.NetworkProtocolNetherNet, NetherNetID: "1234", IPv4Address: "play.example.test", Port: 19132}, "nethernet/http/play.example.test:19132"},
 		{gatherings.Address{NetworkProtocol: realms.NetworkProtocolNetherNet, IPv4Address: "play.example.test", Port: 19132}, "nethernet/http/play.example.test:19132"},
 	} {
@@ -296,11 +338,14 @@ func TestConnectJoinsGatheringsAtConnectTime(t *testing.T) {
 		}
 	}
 	f := newFixture(t, testAccount())
-	f.service.cfg.JoinGathering = func(context.Context, *authcache.Account, uuid.UUID) (*gatherings.Address, error) {
-		return &gatherings.Address{NetworkProtocol: realms.NetworkProtocolDefault}, nil
-	}
-	if err := f.service.Connect(context.Background(), control.TargetGathering, id.String()); err == nil {
-		t.Fatal("an assignment without a host was selected")
+	// DEFAULT, or no protocol, assigns a RakNet server, which nothing can join.
+	for _, protocol := range []realms.NetworkProtocol{realms.NetworkProtocolDefault, ""} {
+		f.service.cfg.JoinGathering = func(context.Context, *authcache.Account, uuid.UUID) (*gatherings.Address, error) {
+			return &gatherings.Address{NetworkProtocol: protocol, IPv4Address: "203.0.113.7", Port: 19132}, nil
+		}
+		if err := f.service.Connect(context.Background(), control.TargetGathering, id.String()); err == nil {
+			t.Fatalf("a %q assignment was selected", protocol)
+		}
 	}
 	f.service.cfg.JoinGathering = func(context.Context, *authcache.Account, uuid.UUID) (*gatherings.Address, error) {
 		return &gatherings.Address{NetworkProtocol: realms.NetworkProtocolNetherNet}, nil
@@ -358,5 +403,93 @@ func TestProfileCarriesTheRenderedAvatar(t *testing.T) {
 	profile, err = service.Profile(context.Background())
 	if err != nil || !profile.AvatarError || profile.Gamertag != "Steve" {
 		t.Fatalf("failed avatar lost available profile: %+v %v", profile, err)
+	}
+}
+
+type tokenFunc func() (*oauth2.Token, error)
+
+func (f tokenFunc) Token() (*oauth2.Token, error) { return f() }
+
+// A published XUID makes its account a local world's operator, so it must go once the saved sign-in
+// is no longer that account's. A shutdown is not such an end.
+func TestEndedSignInWithdrawsTheAccountUnlessSignedOut(t *testing.T) {
+	const xuid = "2535400000000001"
+	for _, test := range []struct {
+		name string
+		end  func(t *testing.T, path string, reject func())
+		want string
+	}{
+		{"rejected", func(_ *testing.T, _ string, reject func()) { reject() }, control.AuthFailed},
+		{"removed", func(t *testing.T, path string, _ func()) { removeSignIn(t, path) }, control.AuthFailed},
+		{"replaced", func(t *testing.T, path string, _ func()) {
+			removeSignIn(t, path)
+			signIn(t, path, func() bool { return false })
+		}, control.AuthFailed},
+		{"shut down", nil, control.AuthSignedIn},
+	} {
+		for _, signedOut := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, signed out %v", test.name, signedOut), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "token.json")
+				rejected := false
+				account := authcache.NewAccount(context.Background(), "", signIn(t, path, func() bool { return rejected }), nil)
+				t.Cleanup(func() { _ = account.Close() })
+				f := newFixture(t, account)
+				f.service.cfg.AccountXUID = func(context.Context, *authcache.Account) string { return xuid }
+				f.service.PublishSignedIn(context.Background())
+				if got := f.store.Auth(); got.XUID != xuid {
+					t.Fatalf("auth before the end = %+v", got)
+				}
+				if test.end == nil {
+					_ = account.Close()
+				} else {
+					test.end(t, path, func() { rejected = true })
+					if _, err := account.Token(); err == nil {
+						t.Fatal("ended sign-in still served a token")
+					}
+				}
+				want := test.want
+				if signedOut {
+					if err := f.service.SignOut(); err != nil {
+						t.Fatal(err)
+					}
+					want = control.AuthSignedOut
+				}
+				f.service.ReportEndedSignIn(context.Background())
+				got := f.store.Auth()
+				if named := got.XUID != "" || got.Gamertag != ""; got.State != want || named != (want == control.AuthSignedIn) {
+					t.Fatalf("auth = %+v, want %s", got, want)
+				}
+			})
+		}
+	}
+}
+
+// signIn saves a new sign-in at path whose refreshes Microsoft refuses once rejected reports true.
+func signIn(t *testing.T, path string, rejected func() bool) oauth2.TokenSource {
+	t.Helper()
+	source, err := authcache.Source(context.Background(), authcache.Config{
+		Path: path,
+		Request: func(context.Context, io.Writer) (*oauth2.Token, error) {
+			return &oauth2.Token{AccessToken: "x", RefreshToken: "y", Expiry: time.Now().Add(time.Hour)}, nil
+		},
+		Refresh: func(token *oauth2.Token, _ io.Writer) oauth2.TokenSource {
+			return tokenFunc(func() (*oauth2.Token, error) {
+				if rejected() {
+					return nil, &oauth2.RetrieveError{ErrorCode: "invalid_grant"}
+				}
+				return token, nil
+			})
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return source
+}
+
+func removeSignIn(t *testing.T, path string) {
+	t.Helper()
+	if err := authcache.Remove(context.Background(), path, os.Remove); err != nil {
+		t.Fatal(err)
 	}
 }

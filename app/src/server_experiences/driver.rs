@@ -1,5 +1,5 @@
-use crate::runtime::network::resource_packs::PackApplication;
 use bevy::prelude::IntoScheduleConfigs;
+use client_packs::resource_packs::PackApplication;
 use client_runtime::network::NetworkHandle;
 use std::path::PathBuf;
 
@@ -96,7 +96,7 @@ pub(crate) fn configure(app: &mut App) {
     if !app.is_plugin_added::<render::ModRenderPlugin>() {
         app.add_plugins(render::ModRenderPlugin);
     }
-    app.init_resource::<crate::environment::ClientPartEnvironment>();
+    app.init_session_resource::<crate::environment::ClientPartEnvironment>();
     app.add_systems(
         Update,
         (

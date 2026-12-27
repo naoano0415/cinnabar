@@ -5,6 +5,7 @@
 //! Binding and property-bag names match those files and the vanilla HUD controller.
 
 use serde_json::Value;
+use std::sync::Arc;
 
 use crate::Context;
 use crate::bind::{CollectionItem, DataSource, FactoryItem};
@@ -16,6 +17,7 @@ use crate::predicate::Scalar;
 pub struct HudModel {
     pub survival_ui: bool,
     pub armor_visible: bool,
+    pub hide_centered: bool,
     pub hotbar_visible: bool,
     /// Shows inventory access beside the classic hotbar on touch-capable hosts.
     pub touch_inventory: bool,
@@ -70,7 +72,8 @@ pub struct HudModel {
     pub player_position: Option<String>,
     /// The `Days played: n` line, when the world shows days played.
     pub days_played: Option<String>,
-    /// The text-background opacity setting, behind the position and days lines and the sidebar.
+    /// The text-background opacity setting, behind titles, action bar messages, the position and
+    /// days lines and the sidebar.
     pub text_background_alpha: f64,
 }
 
@@ -121,8 +124,6 @@ pub struct HudTitle {
     pub fade_in: f64,
     pub stay: f64,
     pub fade_out: f64,
-    /// The text-background opacity setting behind titles.
-    pub background_alpha: f64,
     pub born: f64,
 }
 
@@ -196,7 +197,7 @@ pub fn hud_data_source(model: &HudModel) -> DataSource {
     let mut data = DataSource::new();
     data.set_strict(true);
     for write in HUD_PARTS {
-        write(&mut data, model);
+        write(&mut data, model, None);
     }
     data
 }
@@ -242,7 +243,8 @@ impl HudChanges {
     }
 }
 
-const HUD_PARTS: [fn(&mut DataSource, &HudModel); HudChanges::ALL.components().len()] = [
+type Writer = fn(&mut DataSource, &HudModel, Option<&DataSource>);
+const HUD_PARTS: [Writer; HudChanges::ALL.components().len()] = [
     status_data,
     hotbar_data,
     text_data,
@@ -279,7 +281,7 @@ impl HudBindings {
             {
                 if changed {
                     let mut next = DataSource::new();
-                    write(&mut next, model);
+                    write(&mut next, model, Some(data));
                     replace_part(data, part, next);
                 }
             }
@@ -293,6 +295,14 @@ impl HudBindings {
         let data = std::sync::Arc::make_mut(&mut self.data);
         data.set_global("#hud_alpha", Scalar::Num(f64::from(opacity) / 100.0));
         data.set_global("#hud_propagate_alpha", Scalar::Bool(true));
+        std::sync::Arc::clone(&self.data)
+    }
+
+    /// Binds over what the HUD's own controls wrote into their bags, such as a toggle's state.
+    pub fn set_components(&mut self, components: &crate::Components) -> std::sync::Arc<DataSource> {
+        if !self.data.components.same_bindings(components) {
+            std::sync::Arc::make_mut(&mut self.data).set_components(components.clone());
+        }
         std::sync::Arc::clone(&self.data)
     }
 }
@@ -310,16 +320,19 @@ struct PartKeys {
 fn replace_part(data: &mut DataSource, keys: &mut PartKeys, next: DataSource) {
     macro_rules! replace {
         ($($field:ident),+) => {$(
-            for key in keys.$field.drain(..) { data.$field.remove(&key); }
-            keys.$field.extend(next.$field.keys().cloned());
-            data.$field.extend(next.$field);
+            if keys.$field.len() != next.$field.len() || keys.$field.iter().any(|key| data.$field.get(key) != next.$field.get(key)) {
+                let bag = Arc::make_mut(&mut data.$field);
+                for key in keys.$field.drain(..) { bag.remove(&key); }
+                keys.$field.extend(next.$field.keys().cloned());
+                bag.extend(Arc::unwrap_or_clone(next.$field));
+            }
         )+};
     }
     replace!(globals, collections, collection_defaults, factories);
 }
 
 /// Writes visibility and numeric status bindings.
-fn status_data(data: &mut DataSource, model: &HudModel) {
+fn status_data(data: &mut DataSource, model: &HudModel, _: Option<&DataSource>) {
     // Unbound flags read as false, as the controller answers them.
     data.set_strict(true);
     let flag = |data: &mut DataSource, name: &str, value: bool| {
@@ -327,8 +340,8 @@ fn status_data(data: &mut DataSource, model: &HudModel) {
     };
     for (name, value) in [
         ("#hud_visible", true),
-        ("#hud_visible_centered", true),
-        ("#hud_visible_centered_gui_elements", true),
+        ("#hud_visible_centered", !model.hide_centered),
+        ("#hud_visible_centered_gui_elements", !model.hide_centered),
         ("#show_survival_ui", model.survival_ui),
         // Older pack HUDs gate both their status rows and hotbar on these names.
         ("#is_not_creative_mode", model.survival_ui),
@@ -380,7 +393,7 @@ fn status_data(data: &mut DataSource, model: &HudModel) {
 }
 
 /// Writes item cells and their matching icon references.
-fn hotbar_data(data: &mut DataSource, model: &HudModel) {
+fn hotbar_data(data: &mut DataSource, model: &HudModel, _: Option<&DataSource>) {
     data.set_grid_dimensions("#hotbar_grid_dimensions", [model.hotbar.len() as u32, 1]);
     data.set_collection("hotbar_items", model.hotbar.iter().map(slot_item).collect());
     data.set_global(
@@ -394,7 +407,7 @@ fn hotbar_data(data: &mut DataSource, model: &HudModel) {
 }
 
 /// Writes timed text and controller creation identities.
-fn text_data(data: &mut DataSource, model: &HudModel) {
+fn text_data(data: &mut DataSource, model: &HudModel, _: Option<&DataSource>) {
     titles(data, model);
     if let Some(tip) = &model.tip {
         data.set_global("#tip_text", Scalar::Text(tip.text.clone()));
@@ -443,7 +456,7 @@ fn text_data(data: &mut DataSource, model: &HudModel) {
 }
 
 /// Writes the bounded chat notification collection and factory instances.
-fn chat_data(data: &mut DataSource, model: &HudModel) {
+fn chat_data(data: &mut DataSource, model: &HudModel, old: Option<&DataSource>) {
     data.set_global("#chat_visible", Scalar::Bool(model.chat_visible));
     data.set_global(
         crate::vanilla::Binding::EditorChatVisible.as_str(),
@@ -458,61 +471,75 @@ fn chat_data(data: &mut DataSource, model: &HudModel) {
         Scalar::Json(serde_json::json!([0, 0])),
     );
     if model.chat_visible {
-        data.set_collection(
+        text_rows(
+            data,
+            old,
             "chat_text_grid",
-            model
-                .chat
-                .iter()
-                .map(|line| {
-                    CollectionItem::default().with("#chat_text", Scalar::Text(line.text.clone()))
-                })
-                .collect(),
+            "#chat_text",
+            model.chat.iter().map(|line| &line.text),
         );
+        let prior = old.and_then(|old| old.factories.get("chat_item_factory"));
+        let style = [
+            ("chat_item_lifetime", Value::from(model.chat_lifetime)),
+            (
+                "chat_background_opacity",
+                Value::from(model.chat_background_opacity),
+            ),
+            ("chat_font_type", Value::from("default")),
+            (
+                "chat_font_scale_factor",
+                Value::from(model.chat_text.font_scale),
+            ),
+            (
+                "chat_line_spacing",
+                Value::from(model.chat_text.line_spacing),
+            ),
+        ];
+        let prior = prior.filter(|items| {
+            items.get(0).is_some_and(|item| {
+                style
+                    .iter()
+                    .all(|(name, value)| item.vars.get(*name) == Some(value))
+            })
+        });
         let chat = model
             .chat
             .iter()
             .enumerate()
             .map(|(index, line)| {
-                FactoryItem::new("chat_item", line.born)
+                if let Some(item) = prior.and_then(|items| items.row(index))
+                    && item.born == line.born
+                    && matches!(item.values.get("#text"), Some(Scalar::Text(text)) if text == &line.text)
+                {
+                    return Arc::clone(item);
+                }
+                let item = FactoryItem::new("chat_item", line.born)
                     .named("chat_grid_item")
                     .at("chat_text_grid", index)
-                    .value("#text", Scalar::Text(line.text.clone()))
-                    .var("chat_item_lifetime", Value::from(model.chat_lifetime))
-                    .var(
-                        "chat_background_opacity",
-                        Value::from(model.chat_background_opacity),
-                    )
-                    .var("chat_font_type", Value::from("default"))
-                    .var(
-                        "chat_font_scale_factor",
-                        Value::from(model.chat_text.font_scale),
-                    )
-                    .var(
-                        "chat_line_spacing",
-                        Value::from(model.chat_text.line_spacing),
-                    )
+                    .value("#text", Scalar::Text(line.text.clone()));
+                Arc::new(style.iter().fold(item, |item, (key, value)| item.var(*key, value.clone())))
             })
             .collect();
-        data.set_factory("chat_item_factory", chat);
+        data.set_shared_factory("chat_item_factory", chat);
     }
 }
 
 /// Writes the already ordered sidebar projection.
-fn sidebar_data(data: &mut DataSource, model: &HudModel) {
+fn sidebar_data(data: &mut DataSource, model: &HudModel, old: Option<&DataSource>) {
     data.set_global(
         "#scoreboard_sidebar_visible",
         Scalar::Bool(model.sidebar.is_some()),
     );
-    sidebar(data, model.sidebar.as_ref());
+    sidebar(data, model.sidebar.as_ref(), old);
 }
 
 /// Writes the stable visible boss-bar stack.
-fn boss_data(data: &mut DataSource, model: &HudModel) {
+fn boss_data(data: &mut DataSource, model: &HudModel, _: Option<&DataSource>) {
     boss_bars(data, &model.boss_bars);
 }
 
 /// Writes translated world text and its background setting.
-fn world_data(data: &mut DataSource, model: &HudModel) {
+fn world_data(data: &mut DataSource, model: &HudModel, _: Option<&DataSource>) {
     for (line, visible, text) in [
         (
             &model.player_position,
@@ -601,7 +628,8 @@ fn titles(data: &mut DataSource, model: &HudModel) {
                 .map_or_else(String::new, |title| title.subtitle.clone())
         })),
     );
-    if let Some(title) = &model.title {
+    // The controller creates neither control for an empty text, so a subtitle alone draws nothing.
+    if let Some(title) = model.title.as_ref().filter(|title| !title.title.is_empty()) {
         data.set_factory(
             "hud_title_text_factory",
             vec![
@@ -616,15 +644,18 @@ fn titles(data: &mut DataSource, model: &HudModel) {
                         "subtitle_initially_visible",
                         Value::Bool(!title.subtitle.is_empty()),
                     )
-                    .var("title_alpha", Value::from(title.background_alpha))
+                    .var("title_alpha", Value::from(model.text_background_alpha))
                     // The controller drops the shadow once the background shows.
-                    .var("title_shadow", Value::Bool(title.background_alpha < 0.5))
+                    .var(
+                        "title_shadow",
+                        Value::Bool(model.text_background_alpha < 0.5),
+                    )
                     .var("title_text", Value::from(title.title.clone()))
                     .var("subtitle_text", Value::from(title.subtitle.clone())),
             ],
         );
     }
-    if let Some(bar) = &model.actionbar {
+    if let Some(bar) = model.actionbar.as_ref().filter(|bar| !bar.text.is_empty()) {
         data.set_factory(
             "hud_actionbar_text_factory",
             vec![
@@ -635,19 +666,14 @@ fn titles(data: &mut DataSource, model: &HudModel) {
                     .var("actionbar_text", Value::from(bar.text.clone()))
                     .var(
                         "actionbar_text_background_alpha",
-                        Value::from(
-                            model
-                                .title
-                                .as_ref()
-                                .map_or(0.0, |title| title.background_alpha),
-                        ),
+                        Value::from(model.text_background_alpha),
                     ),
             ],
         );
     }
 }
 
-fn sidebar(data: &mut DataSource, sidebar: Option<&Sidebar>) {
+fn sidebar(data: &mut DataSource, sidebar: Option<&Sidebar>, old: Option<&DataSource>) {
     let Some(sidebar) = sidebar else {
         return;
     };
@@ -659,25 +685,42 @@ fn sidebar(data: &mut DataSource, sidebar: Option<&Sidebar>) {
         "#scoreboard_sidebar_size",
         Scalar::Num(sidebar.rows.len() as f64),
     );
-    let text = |name: &str, value: &str| {
-        CollectionItem::default().with(name, Scalar::Text(value.to_owned()))
-    };
-    data.set_collection(
+    text_rows(
+        data,
+        old,
         "scoreboard_players",
-        sidebar
-            .rows
-            .iter()
-            .map(|(name, _)| text("#player_name_sidebar", name))
-            .collect(),
+        "#player_name_sidebar",
+        sidebar.rows.iter().map(|row| &row.0),
     );
-    data.set_collection(
+    text_rows(
+        data,
+        old,
         "scoreboard_scores",
-        sidebar
-            .rows
-            .iter()
-            .map(|(_, score)| text("#player_score_sidebar", score))
-            .collect(),
+        "#player_score_sidebar",
+        sidebar.rows.iter().map(|row| &row.1),
     );
+}
+
+fn text_rows<'a>(
+    data: &mut DataSource,
+    old: Option<&DataSource>,
+    name: &str,
+    key: &str,
+    texts: impl Iterator<Item = &'a String>,
+) {
+    let prior = old.and_then(|old| old.collections.get(name));
+    let rows = texts
+        .enumerate()
+        .map(|(index, text)| {
+            if let Some(row) = prior.and_then(|rows| rows.row(index))
+                && matches!(row.values.get(key),Some(Scalar::Text(value)) if value == text)
+            {
+                return Arc::clone(row);
+            }
+            Arc::new(CollectionItem::default().with(key, Scalar::Text(text.clone())))
+        })
+        .collect();
+    data.set_shared_rows(name, rows);
 }
 
 /// A `#rrggbb` tint as the `[r, g, b, a]` array a colour binding answers; other

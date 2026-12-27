@@ -136,7 +136,7 @@ fn start_session(replay: bool) -> Result<InstallLayout> {
     let layout = InstallLayout::discover().context("resolve install layout")?;
     SESSION_FILES.call_once(|| {
         seed_settings(&layout);
-        let saved = SettingsOptions::load_user_profile(&layout);
+        let saved = SettingsOptions::load(&layout.user_config_root.join(SETTINGS_FILE));
         launcher_host::proxy::set_saved(saved.proxy());
         crate::app::logging::apply_saved_verbose_setting(&layout);
         crash::prune_reports(&layout);

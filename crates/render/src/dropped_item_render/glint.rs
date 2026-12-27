@@ -26,17 +26,22 @@ pub(super) struct UploadedGlint {
     pub(super) source_size: [u32; 2],
 }
 
-/// Packs one drawn copy, marking whether its per-vertex item glint scale applies.
-pub(super) fn pack_instance(instance: &render_model::DroppedItemInstance) -> GpuItemInstance {
+/// Packs one drawn copy, marking whether its per-vertex item glint scale applies. The rest of that
+/// attribute carries what rounding took from the copy's position.
+pub(super) fn pack_instance(
+    instance: &render_model::DroppedItemInstance,
+    placement: u32,
+) -> GpuItemInstance {
+    let [x, y, z] = instance.position_remainder;
     GpuItemInstance {
         rows: instance.world_from_item,
         meta: [
-            instance.model,
+            placement,
             instance.block_level,
             instance.sky_level,
             instance.overlay_rgba8,
         ],
-        glint: [if instance.glint { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        glint: [if instance.glint { 1.0 } else { 0.0 }, x, y, z],
     }
 }
 
@@ -98,6 +103,7 @@ pub(super) fn upload(
             dimension: TextureDimension::D2,
             format: TextureFormat::Rgba8UnormSrgb,
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         },
         TextureDataOrder::LayerMajor,

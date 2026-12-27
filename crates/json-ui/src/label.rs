@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::tree::ResolvedControl;
 use crate::widgets;
 
-/// 1.26.60's `ui::FontSize` scales: small, normal, large, extra_large.
+/// Text scales for small, normal, large and extra_large in 1.26.60.
 const FONT_SIZE_SCALES: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
 
 /// Label options the text painter needs besides colour and alignment.
@@ -35,6 +35,8 @@ pub struct LabelShape {
     pub scale: f64,
     pub line_padding: f64,
     pub hide_hyphen: bool,
+    /// Selected edit box text: a break at its end keeps the line its caret moves to.
+    pub caret_line: bool,
 }
 
 impl LabelShape {
@@ -43,6 +45,9 @@ impl LabelShape {
             scale: font_scale(control),
             line_padding: widgets::bound_number(control, "line_padding").unwrap_or(0.0),
             hide_hyphen: widgets::bound_bool(control, "hide_hyphen") == Some(true),
+            // Not the caret's own property, which would resize the label with every blink.
+            caret_line: widgets::bound_bool(control, crate::component::TEXT_EDIT_SELECTED)
+                == Some(true),
         }
     }
 }

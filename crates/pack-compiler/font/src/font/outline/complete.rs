@@ -3,56 +3,59 @@
 use super::*;
 use std::collections::BTreeMap;
 
-/// Admits the union of provider character maps, keeping primary artwork on overlap.
+/// Admits every character the face maps, plus the configured derived and original glyphs.
 pub(super) fn compile(
-    sources: &[(&Path, &[u8], &Font)],
+    (source_path, source_bytes, font): (&Path, &[u8], &Font),
     manifest: [u8; 32],
     config: OutlineFontConfig,
+    overlay: Option<&JavaFont>,
 ) -> Result<CompiledFontCarrier, FontCompileError> {
     let mut codepoints = BTreeMap::new();
     codepoints.insert(
         config.replacement_codepoint,
-        (
-            0,
-            config.replacement_codepoint,
-            mathematical::Style::default(),
-        ),
+        (config.replacement_codepoint, mathematical::Style::default()),
     );
-    for (provider, (_, _, font)) in sources.iter().enumerate() {
-        for &codepoint in font.chars().keys() {
-            codepoints.entry(codepoint).or_insert((
-                provider,
-                codepoint,
-                mathematical::Style::default(),
-            ));
-            if codepoints.len() > assets::MAX_FONT_GLYPHS {
-                return Err(invalid("outline character maps exceed the glyph bound"));
-            }
+    for &codepoint in font.chars().keys() {
+        codepoints
+            .entry(codepoint)
+            .or_insert((codepoint, mathematical::Style::default()));
+        if codepoints.len() > assets::MAX_FONT_GLYPHS {
+            return Err(invalid("outline character maps exceed the glyph bound"));
         }
     }
     if config.synthesize_mathematical_letters {
         for (codepoint, base, style) in mathematical::variants() {
-            if sources[0].2.lookup_glyph_index(base) != 0 {
-                codepoints.entry(codepoint).or_insert((0, base, style));
+            if font.lookup_glyph_index(base) != 0 {
+                codepoints.entry(codepoint).or_insert((base, style));
                 if codepoints.len() > assets::MAX_FONT_GLYPHS {
                     return Err(invalid("mathematical fallback exceeds the glyph bound"));
                 }
             }
         }
     }
-    let add_bed =
-        config.include_original_symbols && !codepoints.contains_key(&symbols::BED_CODEPOINT);
-    if add_bed && codepoints.len() == assets::MAX_FONT_GLYPHS {
-        return Err(invalid("original symbols exceed the glyph bound"));
+    if let Some(java) = overlay {
+        codepoints.retain(|ch, _| !java.glyphs.contains_key(ch));
+    }
+    let add_bed = config.include_original_symbols
+        && !codepoints.contains_key(&symbols::BED_CODEPOINT)
+        && !overlay.is_some_and(|font| font.glyphs.contains_key(&symbols::BED_CODEPOINT));
+    let glyph_count =
+        codepoints.len() + usize::from(add_bed) + overlay.map_or(0, |font| font.glyphs.len());
+    if glyph_count > assets::MAX_FONT_GLYPHS {
+        return Err(invalid("complete font exceeds the glyph bound"));
     }
     let mut charge = if add_bed {
         providers::add_charge(0, symbols::bed_alpha_charge(config.pixel_height)?)?
     } else {
         0
     };
+    if let Some(java) = overlay {
+        for glyph in java.glyphs.values() {
+            charge = providers::add_charge(charge, glyph.alpha.len())?;
+        }
+    }
     let mut selected = Vec::with_capacity(codepoints.len());
-    for (codepoint, (provider, base, style)) in codepoints {
-        let font = sources[provider].2;
+    for (codepoint, (base, style)) in codepoints {
         let metrics = if font.lookup_glyph_index(base) == 0 {
             let width = config.pixel_height * 5 / 8;
             let height = config.pixel_height * 7 / 8;
@@ -64,23 +67,12 @@ pub(super) fn compile(
             charge = providers::add_charge(charge, style.charge(&metrics))?;
             Some(metrics)
         };
-        selected.push((codepoint, provider, base, style, metrics));
+        selected.push((codepoint, base, style, metrics));
     }
-    let mut rasterized: Vec<Vec<RasterizedGlyph>> =
-        (0..sources.len()).map(|_| Vec::new()).collect();
-    for (codepoint, provider, base, style, metrics) in selected {
+    let mut rasterized = Vec::with_capacity(selected.len() + usize::from(add_bed));
+    for (codepoint, base, style, metrics) in selected {
         let mut glyph = match metrics {
-            Some(metrics) => rasterize_checked(
-                sources[provider].2,
-                base,
-                config.pixel_height,
-                if provider == 0 {
-                    config.advances
-                } else {
-                    GlyphAdvances::Source
-                },
-                Some(&metrics),
-            )?,
+            Some(metrics) => rasterize_checked(font, base, config.pixel_height, Some(&metrics))?,
             None => synthetic_replacement(config.pixel_height)?,
         };
         glyph.codepoint = codepoint;
@@ -95,59 +87,60 @@ pub(super) fn compile(
             glyph.advance_64 = advance;
         }
         style.apply(&mut glyph)?;
-        rasterized[provider].push(glyph);
+        rasterized.push(glyph);
     }
     if add_bed {
-        rasterized[0].push(symbols::bed(config.pixel_height)?);
+        rasterized.push(symbols::bed(config.pixel_height)?);
     }
-    let mut glyphs = Vec::new();
-    let mut pages = Vec::new();
-    let mut source_total = 0_u64;
-    let mut decoded_bytes = 0_u64;
-    for (provider, rasterized) in rasterized.iter_mut().enumerate() {
-        // Tallest-first shelves within a tier waste the least room.
-        rasterized.sort_unstable_by_key(|glyph| {
-            (
-                packing_tier(glyph.codepoint),
-                std::cmp::Reverse(glyph.height),
-                glyph.codepoint,
-            )
+    // Pack both sources together so spaces and letters share a padded atlas page.
+    let mut ordered: Vec<&RasterizedGlyph> = Vec::with_capacity(glyph_count);
+    ordered.extend(&rasterized);
+    if let Some(java) = overlay {
+        ordered.extend(java.glyphs.values());
+    }
+    ordered.sort_unstable_by_key(|glyph| {
+        (
+            packing_tier(glyph.codepoint),
+            std::cmp::Reverse(glyph.height),
+            glyph.codepoint,
+        )
+    });
+    let side = config.atlas_side;
+    let ranges = page_ranges(&ordered, side)?;
+    let source_length = source_bytes.len() as u64 + overlay.map_or(0, |font| font.source_bytes);
+    let source_total = source_length * ranges.len() as u64;
+    let decoded_bytes = coverage_len(side)? as u64 * ranges.len() as u64;
+    if source_total > MAX_FONT_SOURCE_BYTES {
+        return Err(FontCompileError::SourceTooLarge {
+            path: source_path.into(),
         });
-        let side = if provider == 0 {
-            config.atlas_side
-        } else {
-            config.fallback_atlas_side()
-        };
-        let ranges = page_ranges(rasterized, side)?;
-        let (source_path, source_bytes, _) = sources[provider];
-        source_total += source_bytes.len() as u64 * ranges.len() as u64;
-        decoded_bytes += coverage_len(side)? as u64 * ranges.len() as u64;
-        if source_total > MAX_FONT_SOURCE_BYTES {
-            return Err(FontCompileError::SourceTooLarge {
-                path: source_path.into(),
-            });
+    }
+    if decoded_bytes > MAX_FONT_SOURCE_BYTES || ranges.len() > assets::MAX_FONT_PAGES {
+        return Err(invalid("complete outline pages exceed carrier bounds"));
+    }
+    // The mixed atlas binds the provider JSON, sheets in provider order and outline bytes.
+    let (prefix, hash) = match overlay {
+        Some(java) => ("java-outline", java.source_hash.clone()),
+        None => ("provider-0", Sha256::new()),
+    };
+    let source_sha256 = hash.chain_update(source_bytes).finalize().into();
+    let mut glyphs = Vec::with_capacity(glyph_count);
+    let mut pages = Vec::with_capacity(ranges.len());
+    for (index, (first, last)) in ranges.into_iter().enumerate() {
+        let (mut next, pixels) = pack(&ordered[first..last], side)?;
+        for glyph in &mut next {
+            glyph.page = index as u16;
         }
-        if decoded_bytes > MAX_FONT_SOURCE_BYTES
-            || pages.len() + ranges.len() > assets::MAX_FONT_PAGES
-        {
-            return Err(invalid("complete outline pages exceed carrier bounds"));
-        }
-        for (index, (first, last)) in ranges.into_iter().enumerate() {
-            let (mut next, pixels) = pack(&rasterized[first..last], side)?;
-            for glyph in &mut next {
-                glyph.page = pages.len() as u16;
-            }
-            glyphs.extend(next);
-            pages.push(providers::page(
-                &format!(
-                    "font/provider-{provider}-{}px-{index:03}.png",
-                    config.pixel_height
-                ),
-                source_bytes,
-                pixels,
-                side,
-            )?);
-        }
+        glyphs.extend(next);
+        pages.push(FontTexturePage {
+            source_path: format!("font/{prefix}-{}px-{index:03}.png", config.pixel_height).into(),
+            source_bytes: source_length as u32,
+            source_sha256,
+            pixels_sha256: Sha256::digest(&pixels).into(),
+            width: side,
+            height: side,
+            pixels: FontPixels::Coverage(pixels.into()),
+        });
     }
     glyphs.sort_unstable_by_key(|glyph| glyph.codepoint);
     let bytes = encode_font_catalog(manifest, &glyphs, &pages)?;
@@ -185,7 +178,7 @@ fn packing_tier(codepoint: char) -> u8 {
 
 /// Splits shelves at page boundaries and rejects oversized glyphs before page allocation.
 fn page_ranges(
-    glyphs: &[RasterizedGlyph],
+    glyphs: &[&RasterizedGlyph],
     side: u32,
 ) -> Result<Vec<(usize, usize)>, FontCompileError> {
     let mut ranges = Vec::new();

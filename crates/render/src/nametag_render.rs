@@ -11,7 +11,7 @@ use bevy::render::render_resource::ShaderType;
 #[cfg(test)]
 use bevy::render::renderer::RenderQueue;
 use render_scene::NametagSceneResource;
-use std::{ops::Range, sync::Arc};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use bevy::{
     asset::{load_internal_asset, uuid_handle},
@@ -37,13 +37,13 @@ use bevy::{
         render_resource::{
             AddressMode, BindGroup, BindGroupEntry, BindGroupLayoutDescriptor,
             BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBindingType,
-            BufferId, BufferInitDescriptor, BufferSize, BufferUsages, Canonical, ColorTargetState,
-            ColorWrites, CompareFunction, DepthStencilState, Extent3d, FilterMode, FragmentState,
-            PipelineCache, RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBindingType,
-            SamplerDescriptor, ShaderStages, Specializer, SpecializerKey, TexelCopyBufferLayout,
-            TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
-            TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension, Variants,
-            VertexState,
+            BufferId, BufferInitDescriptor, BufferSize, BufferUsages, CachedRenderPipelineId,
+            Canonical, ColorTargetState, ColorWrites, CompareFunction, DepthStencilState, Extent3d,
+            FilterMode, FragmentState, PipelineCache, RenderPipeline, RenderPipelineDescriptor,
+            Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, Specializer,
+            SpecializerKey, TexelCopyBufferLayout, TextureAspect, TextureDescriptor,
+            TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
+            TextureViewDescriptor, TextureViewDimension, Variants, VertexState,
         },
         renderer::RenderDevice,
         sync_world::MainEntity,
@@ -58,7 +58,7 @@ const RECORD_BYTES: usize = std::mem::size_of::<NametagRecord>();
 use shader::NAMETAG_BLEND;
 
 #[path = "nametag_render/shader.rs"]
-mod shader;
+pub(crate) mod shader;
 
 #[path = "nametag_render/overlay.rs"]
 pub(crate) mod overlay;
@@ -215,6 +215,7 @@ fn init_nametag_gpu(mut commands: Commands, render_device: Res<RenderDevice>) {
         dimension: TextureDimension::D2,
         format: TextureFormat::Rgba8UnormSrgb,
         usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let atlas_view = atlas_texture.create_view(&TextureViewDescriptor {
@@ -296,6 +297,7 @@ struct NametagPipelineSpecializer;
 #[derive(Resource)]
 struct NametagPipeline {
     variants: Variants<RenderPipeline, NametagPipelineSpecializer>,
+    composites: HashMap<(TextureFormat, bool), CachedRenderPipelineId>,
     bind_group_layout: BindGroupLayoutDescriptor,
 }
 
@@ -372,6 +374,7 @@ impl FromWorld for NametagPipeline {
         };
         Self {
             variants: Variants::new(NametagPipelineSpecializer, descriptor),
+            composites: default(),
             bind_group_layout,
         }
     }
@@ -380,7 +383,7 @@ impl FromWorld for NametagPipeline {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, SpecializerKey)]
 struct NametagPipelineKey {
     msaa: Msaa,
-    hdr: bool,
+    format: wgpu::TextureFormat,
     gamma_blend: bool,
     depth: NametagDepth,
 }
@@ -397,11 +400,7 @@ impl Specializer<RenderPipeline> for NametagPipelineSpecializer {
         descriptor.fragment.as_mut().unwrap().targets[0]
             .as_mut()
             .unwrap()
-            .format = if key.hdr {
-            render_scene::SCENE_HDR_FORMAT
-        } else {
-            render_scene::SCENE_COLOR_FORMAT
-        };
+            .format = key.format;
         if key.gamma_blend {
             let fragment = descriptor.fragment.as_mut().unwrap();
             let target = fragment.targets[0].as_mut().unwrap();
@@ -475,7 +474,6 @@ type NametagQueueView = (
     &'static ExtractedView,
     &'static bevy::render::camera::ExtractedCamera,
     &'static Msaa,
-    Option<&'static render_scene::EnhancedRendering>,
     Option<&'static render_scene::shaderpack::ShaderPackRendering>,
 );
 
@@ -493,8 +491,8 @@ fn queue_nametags(
     let functions = draw_functions.read();
     // Preserve complete back-to-front labels and their individual passes after world alpha.
     // At this magnitude one float ULP is 64; 128 avoids losing the batch ordering.
-    for (view_entity, main_entity, view, extracted_camera, msaa, enhanced, pack) in &views {
-        let overlay = overlay::enabled(enhanced.is_some(), pack.is_some());
+    for (view_entity, main_entity, view, extracted_camera, msaa, pack) in &views {
+        let overlay = pack.is_some();
         let Some(phase) = phases.get_mut(&view.retained_view_entity) else {
             continue;
         };
@@ -503,12 +501,15 @@ fn queue_nametags(
                 &pipeline_cache,
                 NametagPipelineKey {
                     msaa: *msaa,
-                    hdr: !overlay && extracted_camera.hdr,
+                    format: if overlay {
+                        render_scene::SCENE_COLOR_FORMAT
+                    } else {
+                        view.target_format
+                    },
                     gamma_blend: overlay
                         || crate::chunk::transparent::gamma_pass::admitted(
                             extracted_camera.hdr,
                             *msaa,
-                            enhanced.is_some(),
                         ),
                     depth: batch.depth,
                 },
@@ -608,15 +609,20 @@ impl crate::pipeline_warmup::PrewarmPipelines for NametagPipeline {
         view: crate::pipeline_warmup::WarmView,
         ids: &mut crate::pipeline_warmup::WarmupIds,
     ) -> Result<(), BevyError> {
+        if view.shader_pack {
+            ids.push(self.composite(cache, view.format, view.msaa));
+        }
         let ordinary = (
             view.msaa,
-            view.hdr,
-            crate::chunk::transparent::gamma_pass::admitted(view.hdr, view.msaa, view.enhanced),
+            view.format,
+            crate::chunk::transparent::gamma_pass::admitted(
+                !view.format.has_srgb_suffix(),
+                view.msaa,
+            ),
         );
-        let overlay_mode = (view.msaa, false, true);
-        let warm_overlay =
-            overlay::enabled(view.enhanced, view.shader_pack) && ordinary != overlay_mode;
-        for (msaa, hdr, gamma_blend) in
+        let overlay_mode = (view.msaa, render_scene::SCENE_COLOR_FORMAT, true);
+        let warm_overlay = view.shader_pack && ordinary != overlay_mode;
+        for (msaa, format, gamma_blend) in
             std::iter::once(ordinary).chain(warm_overlay.then_some(overlay_mode))
         {
             for depth in NametagDepth::ALL {
@@ -624,7 +630,7 @@ impl crate::pipeline_warmup::PrewarmPipelines for NametagPipeline {
                     cache,
                     NametagPipelineKey {
                         msaa,
-                        hdr,
+                        format,
                         gamma_blend,
                         depth,
                     },
@@ -686,7 +692,7 @@ mod tests {
     #[test]
     fn shader_mirrors_the_record_layout_scale_and_lift() {
         let source = include_str!("nametag.wesl");
-        assert_eq!(std::mem::size_of::<NametagRecord>(), 80);
+        assert_eq!(std::mem::size_of::<NametagRecord>(), 96);
         assert!(source.contains("BLOCKS_PER_FONT_PIXEL: f32 = NAMETAG_SCALE_VALUE;"));
         assert!(source.contains("record.line_lift"));
         assert!(!source.contains("TEXT_LIFT_BLOCKS"));
@@ -694,62 +700,58 @@ mod tests {
 
     #[test]
     fn encoded_blending_selects_the_matching_attachment_and_shader() {
-        for hdr in [false, true] {
+        for format in render_scene::SCENE_FORMATS {
             for msaa in [Msaa::Off, Msaa::Sample4] {
-                for enhanced in [false, true] {
-                    let gamma_blend =
-                        crate::chunk::transparent::gamma_pass::admitted(hdr, msaa, enhanced);
-                    for depth in NametagDepth::ALL {
-                        let mut descriptor = RenderPipelineDescriptor {
-                            fragment: Some(FragmentState {
-                                targets: vec![Some(ColorTargetState {
-                                    format: render_scene::SCENE_COLOR_FORMAT,
-                                    blend: Some(BlendState::ALPHA_BLENDING),
-                                    write_mask: ColorWrites::ALL,
-                                })],
-                                ..default()
-                            }),
-                            depth_stencil: Some(DepthStencilState {
-                                format: CORE_3D_DEPTH_FORMAT,
-                                depth_write_enabled: Some(false),
-                                depth_compare: Some(CompareFunction::Always),
-                                stencil: default(),
-                                bias: default(),
-                            }),
+                let gamma_blend = crate::chunk::transparent::gamma_pass::admitted(
+                    !format.has_srgb_suffix(),
+                    msaa,
+                );
+                for depth in NametagDepth::ALL {
+                    let mut descriptor = RenderPipelineDescriptor {
+                        fragment: Some(FragmentState {
+                            targets: vec![Some(ColorTargetState {
+                                format: render_scene::SCENE_COLOR_FORMAT,
+                                blend: Some(BlendState::ALPHA_BLENDING),
+                                write_mask: ColorWrites::ALL,
+                            })],
                             ..default()
-                        };
-                        NametagPipelineSpecializer
-                            .specialize(
-                                NametagPipelineKey {
-                                    msaa,
-                                    hdr,
-                                    gamma_blend,
-                                    depth,
-                                },
-                                &mut descriptor,
-                            )
-                            .unwrap();
-                        let fragment = descriptor.fragment.unwrap();
-                        let target = fragment.targets[0].as_ref().unwrap();
-                        let base = if hdr {
-                            render_scene::SCENE_HDR_FORMAT
+                        }),
+                        depth_stencil: Some(DepthStencilState {
+                            format: CORE_3D_DEPTH_FORMAT,
+                            depth_write_enabled: Some(false),
+                            depth_compare: Some(CompareFunction::Always),
+                            stencil: default(),
+                            bias: default(),
+                        }),
+                        ..default()
+                    };
+                    NametagPipelineSpecializer
+                        .specialize(
+                            NametagPipelineKey {
+                                msaa,
+                                format,
+                                gamma_blend,
+                                depth,
+                            },
+                            &mut descriptor,
+                        )
+                        .unwrap();
+                    let fragment = descriptor.fragment.unwrap();
+                    let target = fragment.targets[0].as_ref().unwrap();
+                    let base = format;
+                    assert_eq!(
+                        target.format,
+                        if gamma_blend {
+                            base.remove_srgb_suffix()
                         } else {
-                            render_scene::SCENE_COLOR_FORMAT
-                        };
-                        assert_eq!(
-                            target.format,
-                            if gamma_blend {
-                                base.remove_srgb_suffix()
-                            } else {
-                                base
-                            }
-                        );
-                        assert_eq!(target.blend, Some(NAMETAG_BLEND));
-                        assert_eq!(
-                            fragment.shader_defs.contains(&"NAMETAG_GAMMA_BLEND".into()),
-                            gamma_blend
-                        );
-                    }
+                            base
+                        }
+                    );
+                    assert_eq!(target.blend, Some(NAMETAG_BLEND));
+                    assert_eq!(
+                        fragment.shader_defs.contains(&"NAMETAG_GAMMA_BLEND".into()),
+                        gamma_blend
+                    );
                 }
             }
         }
@@ -782,7 +784,7 @@ mod tests {
                         .specialize(
                             NametagPipelineKey {
                                 msaa,
-                                hdr: false,
+                                format: render_scene::SCENE_COLOR_FORMAT,
                                 gamma_blend: false,
                                 depth: NametagDepth::of(&NametagRecord {
                                     depth_tested: u32::from(depth_tested),

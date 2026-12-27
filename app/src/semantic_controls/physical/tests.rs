@@ -361,6 +361,15 @@ fn input_modes_follow_their_source_gates() {
 }
 
 #[test]
+fn absent_devices_need_no_sample_buffers() {
+    for limit in [MAX_CONTROLLERS, MAX_TOUCH_CONTACTS] {
+        let empty = select_lowest_by_key(std::iter::empty::<u64>(), limit, |id| *id);
+        assert_eq!(empty.samples.capacity(), 0);
+        assert_eq!(empty.ignored, 0);
+    }
+}
+
+#[test]
 fn device_sampling_keeps_lowest_stable_ids_and_counts_overflow() {
     let controllers = (0..=MAX_CONTROLLERS)
         .rev()
@@ -674,6 +683,45 @@ fn gamepad_remains_available_in_both_touch_and_keyboard_mouse_modes() {
         let snapshot = runtime.finalize_routed_input().unwrap();
         assert_eq!(snapshot.input_mode, InputMode::GamePad);
         assert!(snapshot.phases[Action::Jump as usize].pressed);
+    }
+}
+
+/// A controller's right trigger attacks and its left trigger uses.
+#[test]
+fn physical_triggers_reach_their_default_actions() {
+    for (trigger, held, idle) in [
+        (GamepadButton::RightTrigger2, Action::Attack, Action::Use),
+        (GamepadButton::LeftTrigger2, Action::Use, Action::Attack),
+    ] {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<Touches>()
+            .init_resource::<SemanticTouchTargets>()
+            .init_resource::<PendingDeviceFrame>()
+            .init_resource::<SemanticInputRuntime>()
+            .init_resource::<SemanticRouteState>()
+            .add_systems(Update, (collect_raw_input, route_semantic_input).chain());
+        app.world_mut().spawn((
+            Window {
+                focused: true,
+                ..Default::default()
+            },
+            CursorOptions::default(),
+            PrimaryWindow,
+        ));
+        let mut pad = Gamepad::default();
+        pad.analog_mut().set(trigger, 1.0);
+        app.world_mut().spawn(pad);
+
+        app.update();
+
+        let mut runtime = app.world_mut().resource_mut::<SemanticInputRuntime>();
+        let snapshot = runtime.finalize_routed_input().unwrap();
+        assert_eq!(snapshot.input_mode, InputMode::GamePad);
+        assert!(snapshot.phases[held as usize].held, "{trigger:?}");
+        assert!(!snapshot.phases[idle as usize].held, "{trigger:?}");
     }
 }
 

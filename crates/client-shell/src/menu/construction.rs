@@ -6,7 +6,7 @@ use super::input::fields::{field_editor, proxy_editors};
 use launcher::menu::MenuDialog;
 #[cfg(test)]
 use launcher::menu::settings_options::SettingId;
-use launcher::menu::settings_options::SettingsOptions;
+use launcher::menu::settings_options::{SETTINGS_FILE, SettingsOptions};
 use {
     super::*, launcher::install_layout::InstallLayout, launcher::menu::MenuField,
     launcher::menu::view::MenuView,
@@ -64,7 +64,7 @@ impl MenuRuntime {
                 ));
                 launcher_host::video_settings::SavedVideoSettings::default()
             });
-        let settings_options = SettingsOptions::load_user_profile(&layout);
+        let settings_options = SettingsOptions::load(&layout.user_config_root.join(SETTINGS_FILE));
         launcher_host::proxy::set_saved(settings_options.proxy());
         let (proxy_host, proxy_port, proxy_username, proxy_password) =
             proxy_editors(&settings_options);
@@ -173,14 +173,17 @@ impl MenuRuntime {
                 shader_pack_remove_request: None,
                 shader_pack_import: Default::default(),
                 shader_options: Default::default(),
+                shader_catalog: Default::default(),
             },
             catalog: MenuCatalog {
                 servers: loaded.servers.into(),
                 saves: ServerWriter::new(config_path.clone(), loaded.allow_writes),
                 featured: initial.featured,
                 ping_targets: Default::default(),
+                avatars: Default::default(),
                 realms: initial.realms,
                 friends: initial.friends,
+                lan_worlds: Default::default(),
                 catalog_message: initial.catalog_message,
                 catalog_started: false,
                 catalog: launcher_host::catalog::Catalog::new(
@@ -198,6 +201,7 @@ impl MenuRuntime {
                 auth_restart_requested: false,
                 account_core: None,
                 control_auth: None,
+                control_xuid: None,
                 sign_in_browser: Default::default(),
                 sign_in_requested: false,
                 sign_in_cancelled: false,
@@ -260,12 +264,14 @@ impl MenuRuntime {
                 settings_options: std::sync::Arc::new(settings_options),
                 storage: initial.storage,
                 storage_reader: None,
+                transfer: Default::default(),
                 settings_dirty: false,
                 settings_writer: None,
                 settings_retry_at: None,
                 settings_apply: true,
                 session_overrides: Vec::new(),
                 transient_toggles: false,
+                touch_layout: Default::default(),
                 language_choices,
                 language_pending,
                 language_asset_path,

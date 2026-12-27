@@ -13,12 +13,20 @@ impl ActorStore {
         if self.remote_state_excluded_runtime_id == Some(runtime_id) {
             self.replace_local_actor_lifetime(sequence);
         }
+        if let ActorKind::Player { uuid, .. } = &actor.kind {
+            if self.roster.players.contains_key(uuid)
+                || self.roster.unlisted_players.contains_key(uuid)
+            {
+                self.roster.ready_appearances.changed(*uuid);
+            } else {
+                self.roster.ready_appearances.retired(*uuid);
+            }
+        }
         self.effect_members.remove(runtime_id);
         self.notices.synchronized_audio.remove_runtime(runtime_id);
         self.unique_to_runtime.remove(&actor.unique_id);
         let lifetime = self.lifetime_for(&actor);
         self.items.remove(lifetime);
-        self.actions.remove(lifetime);
         self.remove_links_for(actor.unique_id);
         true
     }

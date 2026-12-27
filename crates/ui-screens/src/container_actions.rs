@@ -1,5 +1,5 @@
-//! What a press on a container screen addresses, shared by the engine-drawn screens, the
-//! Java-styled fallback and the client's inventory input.
+//! What a press on a container screen addresses, shared by the engine-drawn screens and the
+//! client's inventory input.
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum InventoryCellHit {
@@ -67,7 +67,7 @@ pub enum Widget {
     AnvilName,
     /// Opens or closes the recipe book.
     BookToggle,
-    /// Flips the survival recipe book between craftable-only and every recipe.
+    /// Toggles the recipe book's ingredient filter.
     RecipeFilter,
     /// Picks the inventory layout by its radio index: survival, recipe book, or
     /// the creative wide list.

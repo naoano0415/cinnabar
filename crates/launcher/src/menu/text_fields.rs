@@ -6,6 +6,9 @@ impl MenuAction {
     /// The text field a press on this control focuses.
     pub fn text_field(self) -> Option<MenuField> {
         match self {
+            Self::TouchLayout(
+                super::settings_options::touch_layout::TouchLayoutAction::EnterCode,
+            ) => Some(MenuField::TouchLayoutCode),
             Self::SettingsMacroCommand(slot) => Some(MenuField::MacroCommand(slot)),
             Self::SettingsProxyHost => Some(MenuField::ProxyHost),
             Self::SettingsProxyPort => Some(MenuField::ProxyPort),

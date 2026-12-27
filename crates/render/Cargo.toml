@@ -21,12 +21,6 @@ reads = [
 alloc-stats = ["render-scene/alloc-stats"]
 tracy = ["bevy/trace", "dep:tracy-client", "render-scene/tracy"]
 publication-test-support = []
-# Builds the interpolation GPU backend; presentation integration is not enabled yet.
-frame-generation = []
-# Compiles the hard-disabled Enhanced renderer.
-enhanced = []
-# Enables bounded development captures while the production switch stays disabled.
-enhanced-diagnostics = ["enhanced", "render-model/enhanced-diagnostics", "render-scene/enhanced-diagnostics"]
 
 [dependencies]
 web-time.workspace = true
@@ -62,11 +56,11 @@ sha2 = { workspace = true, features = ["asm"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
-# Reads marker command-buffer host times for whole-frame GPU timing.
+# Reads command-buffer host times and checks mailbox texture usage.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CABase", "objc2-core-foundation"] }
-objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLCommandBuffer", "objc2-core-foundation"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLCommandBuffer", "MTLTexture", "objc2-core-foundation"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Performance", "Win32_System_Threading"] }

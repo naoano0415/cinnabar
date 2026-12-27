@@ -16,14 +16,11 @@ pub(in crate::chunk) fn drawable_allocation_identity(
     if !chunk_tint_identity_is_active(allocation.tint_identity, active_tint_identity) {
         return None;
     }
-    let identity = FrameAllocationIdentity {
-        entity,
-        key: allocation.key,
-        generation: allocation.generation,
-    };
+    let identity = allocation.frame_identity(entity);
     frame_probe.accepts(entity, identity).then_some(identity)
 }
 
+#[cfg(test)]
 pub(in crate::chunk) fn prepare_indirect_batch_draws<'a>(
     allocations: impl IntoIterator<Item = (Entity, &'a GpuChunkAllocation)>,
     frame_probe: &FrameProbeScope<'_>,
@@ -49,6 +46,7 @@ pub(in crate::chunk) fn prepare_indirect_batch_draws<'a>(
     (commands, drawn)
 }
 
+#[cfg(test)]
 pub(in crate::chunk) fn prepare_model_indirect_batch_draws<'a>(
     allocations: impl IntoIterator<Item = (Entity, &'a GpuChunkAllocation)>,
     frame_probe: &FrameProbeScope<'_>,
@@ -74,6 +72,7 @@ pub(in crate::chunk) fn prepare_model_indirect_batch_draws<'a>(
     (commands, drawn)
 }
 
+#[cfg(test)]
 pub(in crate::chunk) fn prepare_depth_liquid_indirect_batch_draws<'a>(
     allocations: impl IntoIterator<Item = (Entity, &'a GpuChunkAllocation)>,
     frame_probe: &FrameProbeScope<'_>,
@@ -124,8 +123,7 @@ pub(in crate::chunk) fn reserve_indirect_commands(
     true
 }
 
-/// Writes the frame's indirect commands and their vertex offsets unless the buffers already stand
-/// for exactly these commands; returns the bytes written or a failed-generation error. Shaders
+/// Writes the changed span of commands and vertex offsets. Shaders
 /// see each command's base vertex and first instance only through its offsets: DX12 leaves both
 /// out of the index builtins of indirect draws.
 pub(in crate::chunk) fn upload_indirect_commands_if_changed(
@@ -141,6 +139,13 @@ pub(in crate::chunk) fn upload_indirect_commands_if_changed(
     if arena.uploaded_indirect_bytes == bytes {
         return Ok(0);
     }
+    let changed = changed_indirect_range(&arena.uploaded_indirect_bytes, bytes);
+    if changed.is_empty() {
+        arena.uploaded_indirect_bytes.truncate(bytes.len());
+        return Ok(0);
+    }
+    let first = changed.start as u64;
+    let commands = &commands[changed.clone()];
     let written = commands.len() as u64 * (INDEXED_INDIRECT_BYTES + INDIRECT_OFFSET_BYTES);
     #[cfg(feature = "tracy")]
     let _span = bevy::log::info_span!(
@@ -149,7 +154,7 @@ pub(in crate::chunk) fn upload_indirect_commands_if_changed(
         bytes = written
     )
     .entered();
-    let (args, offsets): (Vec<_>, Vec<_>) = (0..)
+    let (args, offsets): (Vec<_>, Vec<_>) = (first as u32..)
         .zip(commands)
         .map(|(draw, command)| offset_args(draw, bytemuck::cast(*command)))
         .unzip();
@@ -160,21 +165,41 @@ pub(in crate::chunk) fn upload_indirect_commands_if_changed(
         || {
             render_queue.profiled_write_buffer(
                 &arena.indirect_buffer,
-                0,
+                first * INDEXED_INDIRECT_BYTES,
                 bytemuck::cast_slice(&args),
             );
             render_queue.profiled_write_buffer(
                 &arena.indirect_offset_buffer,
-                0,
+                first * INDIRECT_OFFSET_BYTES,
                 bytemuck::cast_slice(&offsets),
             );
         },
     )?;
     #[cfg(feature = "tracy")]
     drop(_span);
-    arena.uploaded_indirect_bytes.clear();
-    arena.uploaded_indirect_bytes.extend_from_slice(bytes);
+    let start = changed.start * INDEXED_INDIRECT_BYTES as usize;
+    let end = changed.end * INDEXED_INDIRECT_BYTES as usize;
+    arena.uploaded_indirect_bytes.resize(bytes.len(), 0);
+    arena.uploaded_indirect_bytes[start..end].copy_from_slice(&bytes[start..end]);
     Ok(written)
+}
+
+/// Only identical slots at the same absolute draw index can keep their DX12 offsets.
+fn changed_indirect_range(previous: &[u8], current: &[u8]) -> Range<usize> {
+    let previous = previous
+        .as_chunks::<{ INDEXED_INDIRECT_BYTES as usize }>()
+        .0;
+    let current = current.as_chunks::<{ INDEXED_INDIRECT_BYTES as usize }>().0;
+    let mut common = previous.iter().zip(current);
+    let Some(first) = common.position(|(old, new)| old != new) else {
+        return previous.len().min(current.len())..current.len();
+    };
+    let end = if current.len() > previous.len() {
+        current.len()
+    } else {
+        current.len() - common.rev().take_while(|(old, new)| old == new).count()
+    };
+    first..end
 }
 
 pub(in crate::chunk) fn sorted_visible_entities<T>(
@@ -185,27 +210,23 @@ pub(in crate::chunk) fn sorted_visible_entities<T>(
     visible
 }
 
-/// Draws nearer cube chunks first so depth can reject hidden alpha-tested terrain.
+/// Draws nearby cubes first, with stable entity ties across camera turns.
 pub(in crate::chunk) fn front_to_back_cube_entities(
     visible: impl IntoIterator<Item = (Entity, SubChunkKey)>,
-    rangefinder: &ViewRangefinder3d,
+    [x, y, z]: [i32; 3],
 ) -> Vec<Entity> {
     let mut visible = visible
         .into_iter()
         .map(|(entity, key)| {
-            // Equal-sized sub-chunks have the same origin-to-centre offset, so
-            // their origins and centres have the same camera-depth ordering.
-            let origin = Vec3::from_array(chunk_origin(key).map(|value| value as f32));
-            (entity, rangefinder.distance(&origin))
+            let square = |a: i32, b| u64::from(a.abs_diff(b)).pow(2);
+            let distance = square(key.x, x)
+                .saturating_add(square(key.y, y))
+                .saturating_add(square(key.z, z));
+            (distance, entity)
         })
         .collect::<Vec<_>>();
-    // Bevy's camera looks along negative view Z. Preserve entity order at ties.
-    visible.sort_unstable_by(|(left, left_depth), (right, right_depth)| {
-        right_depth
-            .total_cmp(left_depth)
-            .then_with(|| left.cmp(right))
-    });
-    visible.into_iter().map(|(entity, _)| entity).collect()
+    visible.sort_unstable();
+    visible.into_iter().map(|(_, entity)| entity).collect()
 }
 
 #[cfg(test)]
@@ -217,7 +238,6 @@ pub(in crate::chunk) type DrawChunkCommands = crate::gpu_timing::GpuDrawSpan<
         crate::chunk::gpu_cull::SkipOccludedTerrain,
         SetItemPipeline,
         crate::lighting::SetWorldLightmap,
-        crate::enhanced::SetEnhancedViewBindGroup<2>,
         DrawPackedChunk,
     ),
 >;
@@ -226,7 +246,6 @@ pub(in crate::chunk) type DrawChunkIndirectCommands = crate::gpu_timing::GpuDraw
     (
         SetItemPipeline,
         crate::lighting::SetWorldLightmap,
-        crate::enhanced::SetEnhancedViewBindGroup<2>,
         DrawPackedChunksIndirect,
     ),
 >;
@@ -236,7 +255,6 @@ pub(in crate::chunk) type DrawModelCommands = crate::gpu_timing::GpuDrawSpan<
         crate::chunk::gpu_cull::SkipOccludedTerrain,
         SetItemPipeline,
         crate::lighting::SetWorldLightmap,
-        crate::enhanced::SetEnhancedViewBindGroup<2>,
         DrawPackedModel,
     ),
 >;
@@ -245,7 +263,6 @@ pub(in crate::chunk) type DrawModelIndirectCommands = crate::gpu_timing::GpuDraw
     (
         SetItemPipeline,
         crate::lighting::SetWorldLightmap,
-        crate::enhanced::SetEnhancedViewBindGroup<2>,
         DrawPackedModelsIndirect,
     ),
 >;
@@ -254,7 +271,6 @@ pub(in crate::chunk) type DrawTransparentModelCommands = crate::gpu_timing::GpuD
     (
         SetItemPipeline,
         crate::lighting::SetWorldLightmap,
-        crate::enhanced::SetEnhancedViewBindGroup<2>,
         DrawPackedTransparentModel,
     ),
 >;
@@ -264,7 +280,6 @@ pub(in crate::chunk) type DrawDepthLiquidCommands = crate::gpu_timing::GpuDrawSp
         crate::chunk::gpu_cull::SkipOccludedTerrain,
         SetItemPipeline,
         crate::lighting::SetWorldLightmap,
-        crate::enhanced::SetEnhancedViewBindGroup<2>,
         DrawDepthLiquid,
     ),
 >;
@@ -273,7 +288,6 @@ pub(in crate::chunk) type DrawDepthLiquidIndirectCommands = crate::gpu_timing::G
     (
         SetItemPipeline,
         crate::lighting::SetWorldLightmap,
-        crate::enhanced::SetEnhancedViewBindGroup<2>,
         DrawDepthLiquidsIndirect,
     ),
 >;
@@ -282,7 +296,6 @@ pub(in crate::chunk) type DrawTransparentLiquidCommands = crate::gpu_timing::Gpu
     (
         SetItemPipeline,
         crate::lighting::SetWorldLightmap,
-        crate::enhanced::SetEnhancedViewBindGroup<2>,
         DrawTransparentLiquid,
     ),
 >;
@@ -291,7 +304,6 @@ pub(in crate::chunk) type DrawTransparentLiquidDirectCommands = crate::gpu_timin
     (
         SetItemPipeline,
         crate::lighting::SetWorldLightmap,
-        crate::enhanced::SetEnhancedViewBindGroup<2>,
         DrawTransparentLiquidDirect,
     ),
 >;
@@ -300,7 +312,6 @@ pub(in crate::chunk) type DrawTransparentLiquidIndirectCommands = crate::gpu_tim
     (
         SetItemPipeline,
         crate::lighting::SetWorldLightmap,
-        crate::enhanced::SetEnhancedViewBindGroup<2>,
         DrawTransparentLiquidIndirect,
     ),
 >;

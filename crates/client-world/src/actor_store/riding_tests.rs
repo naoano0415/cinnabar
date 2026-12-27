@@ -530,9 +530,8 @@ fn vehicle_control_does_not_promote_a_later_player_after_removal() {
     assert!(store.rider_controls_vehicle(5));
 }
 
-/// Vanilla's 26.30 `ActorLinkSystem::_tick` applies queued links in arrival order once per
-/// tick, skipping and dropping any whose actor is missing then. A player that spawns in its link's tick keeps
-/// its place ahead of a later player; one that spawns after a tick boards behind.
+/// In 26.30, a player spawning in the same tick as the link keeps that link's place in
+/// arrival order. A player spawning later boards behind the other players.
 #[test]
 fn vehicle_control_resolves_an_earlier_unknown_player() {
     for (kind, ticked) in [ActorLinkType::Rider, ActorLinkType::Passenger]
@@ -585,9 +584,7 @@ fn vehicle_control_resolves_an_earlier_unknown_nonplayer() {
     assert!(!store.rider_controls_vehicle(5));
 }
 
-/// An unresolved earlier rider never holds back a later one: vanilla's 26.30
-/// `ActorLinkSystem::_tick` skips a link whose actor is missing and applies the rest. Removing or moving that rider leaves
-/// the known player in control.
+/// Removing or moving an unknown rider leaves the next player in control.
 #[test]
 fn vehicle_control_releases_a_cancelled_unknown_rider() {
     for cancellation in 0..3 {
@@ -789,7 +786,9 @@ fn a_rider_left_inside_its_vehicle_passes_through_it_until_released() {
 fn a_local_rider_leaving_on_the_client_keeps_its_link_until_the_server_unlinks() {
     let mut store = player_on_boat(Some([0.0; 3]), false);
     assert_eq!(shown_on_boat(&store), [true; 3]);
+    assert!(store.rider_render_seat(10, 0.5).is_some());
     leave_beside_boat(&mut store);
+    assert!(store.rider_render_seat(10, 0.5).is_none());
     assert!(store.left_local_vehicle(10));
     assert_eq!(shown_on_boat(&store), [false; 3]);
     assert_eq!(
@@ -847,4 +846,88 @@ fn a_rider_that_left_on_the_client_collides_with_its_vehicle() {
         seated + 1,
         "the boat collides again"
     );
+}
+
+/// A rider on the staged or live mount lands where the same rider seated by the live tick draws,
+/// `alpha` of the way through the frame, so the local rider glides with its mount instead of
+/// holding the seat of the tick the mount last completed.
+#[test]
+fn a_streamed_rider_draws_on_the_mount_s_eased_pose() {
+    let mut store = player_on_boat(Some([1.0, 2.0, 0.5]), false);
+    store.advance_interpolation_ticks(1);
+    let mut movement = super::tests::network_move(20, 12.0, false);
+    let ActorEvent::Move(ref mut event) = movement else {
+        unreachable!()
+    };
+    event.position[0] = Some(22.0);
+    store.apply(1, 4, movement);
+    for (ticks, alpha) in [(1, 0.5), (0, 0.25), (2, 0.75), (0, 0.5)] {
+        store.predict_remote_motion(ticks);
+        let before = store.rider_seat_pose(10).unwrap().0;
+        let staged = store.rider_render_seat(10, alpha).unwrap().into_inner();
+        store.advance_interpolation_frame(ticks);
+        let drawn = store
+            .get(10)
+            .unwrap()
+            .interpolated_position(alpha)
+            .unwrap()
+            .into_inner();
+        for axis in 0..3 {
+            assert!(
+                (staged[axis] - drawn[axis]).abs() < 0.00001,
+                "{ticks} ticks, alpha {alpha}: {staged:?} against {drawn:?}"
+            );
+        }
+        if ticks > 0 {
+            // The seat of the last completed tick is not where the mount's frame draws it.
+            assert!((before[0] - drawn[0]).abs() > 0.01, "{before:?} {drawn:?}");
+        }
+    }
+}
+
+/// A rider whose mount is itself seated has no mount pose of its own to follow.
+#[test]
+fn a_rider_on_a_seated_mount_has_no_render_seat() {
+    let mut store = player_on_boat(Some([1.0, 2.0, 0.5]), false);
+    store.apply(1, 5, spawn(30, 30));
+    store.apply_link(1, 6, link(20, 30, ActorLinkType::Rider));
+    assert!(store.rider_render_seat(10, 0.5).is_none());
+}
+
+/// Carts have no playback of their own: like every streamed mount, their three-tick easing keeps
+/// the rider at the server's pace while up to two packets in a row are lost.
+#[test]
+fn a_ridden_cart_keeps_its_pace_through_lost_packets() {
+    const FRAMES_PER_TICK: u16 = 4;
+    const BLOCKS_PER_TICK: f32 = 0.4;
+    let mut store = player_on_boat(Some([0.0; 3]), false);
+    store.actors.get_mut(&20).unwrap().entity_fact.native_class =
+        assets::facts::entity::NativeEntityClass::Minecart;
+    let mut previous = None;
+    for tick in 1..120_u16 {
+        if !matches!(tick % 10, 4 | 5 | 8) {
+            let mut movement = super::tests::network_move(20, 5.0, false);
+            let ActorEvent::Move(ref mut event) = movement else {
+                unreachable!()
+            };
+            event.position[0] = Some(10.0 + BLOCKS_PER_TICK * f32::from(tick));
+            store.apply(1, 10 + u64::from(tick), movement);
+        }
+        for frame in 0..FRAMES_PER_TICK {
+            let ticks = u32::from(frame == 0);
+            let alpha = f32::from(frame) / f32::from(FRAMES_PER_TICK);
+            store.predict_remote_motion(ticks);
+            let seat = store.rider_render_seat(10, alpha).unwrap().into_inner()[0];
+            store.advance_interpolation_frame(ticks);
+            let step = previous
+                .replace(seat)
+                .map_or(0.0, |previous| seat - previous);
+            let pace = BLOCKS_PER_TICK / f32::from(FRAMES_PER_TICK);
+            // The easing needs a few seconds of travel to settle at its steady lag.
+            assert!(
+                tick < 60 || (step - pace).abs() < pace * 0.001,
+                "tick {tick}, frame {frame}: {step} against {pace}"
+            );
+        }
+    }
 }

@@ -184,6 +184,7 @@ pub fn compile_block_overlay_with_textures(
         slots: TextureSlots::default(),
         materials: HashMap::new(),
         state_masks: bindings::StateMasks::default(),
+        legacy_faces: false,
         unresolved_masks: Default::default(),
         pbr: Default::default(),
         visuals: HashMap::new(),
@@ -221,7 +222,7 @@ pub fn compile_block_overlay_with_textures(
                 );
                 let physics = block.physics_for_state(index as u32);
                 visual.components.random_offset = physics.random_offset;
-                legacy.apply(&block.name, &mut visual.components);
+                builder.legacy_faces = legacy.apply(&block.name, &mut visual.components);
                 builder.state_masks =
                     bindings.apply(block, Some(&state.values), &mut visual.components);
                 builder.push_state(
@@ -242,7 +243,7 @@ pub fn compile_block_overlay_with_textures(
                 condition::state_visual(block, &expressions, values.as_deref(), &mut builder.gaps);
             let physics = block.physics_for_state(state);
             visual.components.random_offset = physics.random_offset;
-            legacy.apply(&block.name, &mut visual.components);
+            builder.legacy_faces = legacy.apply(&block.name, &mut visual.components);
             builder.state_masks = bindings.apply(block, values.as_deref(), &mut visual.components);
             builder.push_state(
                 &visual,
@@ -344,6 +345,9 @@ struct Builder<'a> {
     materials: HashMap<(String, u32, u32, [u32; 3]), u32>,
     /// Mask textures bindings assign to the state being pushed.
     state_masks: bindings::StateMasks,
+    /// Whether the current state draws its `blocks.json` faces as an ordinary cube, with the
+    /// ordinary face shades.
+    legacy_faces: bool,
     /// Binding mask keys that resolved to no texture, counted once each.
     unresolved_masks: std::collections::HashSet<Box<str>>,
     /// Textures whose colour came from a server texture set, for their surface layers.
@@ -404,8 +408,8 @@ impl Builder<'_> {
     ) -> BlockVisual {
         let components = &state.components;
         let key = format!(
-            "{components:?}{:?}{:?}",
-            state.hidden_bones, self.state_masks
+            "{components:?}{:?}{:?}{}",
+            state.hidden_bones, self.state_masks, self.legacy_faces
         );
         if let Some(visual) = self.visuals.get(&key) {
             return *visual;
@@ -413,10 +417,10 @@ impl Builder<'_> {
         let checkpoint = self.texture_checkpoint();
         // Quarter turns keep a full cube; positive scale and translation move its faces. A
         // reflecting or zero scale would turn model faces inside out, so it stays a cube.
-        let cube_transform = components.transformation.is_none_or(|transform| {
-            (transform.scale == [1.0; 3] && transform.translation == [0.0; 3])
-                || transform.scale.iter().any(|&axis| axis <= 0.0)
-        });
+        let cube_transform = preserves_unit_cube(components)
+            || components
+                .transformation
+                .is_some_and(|transform| transform.scale.iter().any(|&axis| axis <= 0.0));
         let visual = match components.geometry.as_deref() {
             // Blending cubes take the model path: each face keeps its own render layer, and
             // blended faces stay drawn against identical neighbours.
@@ -858,6 +862,13 @@ const FACE_NORMALS: [[i32; 3]; 6] = [
     [0, 0, 1],
 ];
 
+/// Quarter turns leave a unit cube's boundary unchanged.
+fn preserves_unit_cube(components: &CustomVisualComponents) -> bool {
+    components
+        .transformation
+        .is_none_or(|transform| transform.scale == [1.0; 3] && transform.translation == [0.0; 3])
+}
+
 /// Applies the block transformation about the block centre and converts to
 /// carrier fixed point: 1/256 block positions and 1/4096 tile UVs.
 fn quantize(
@@ -890,15 +901,16 @@ fn quantize(
         }
     }
     if quad.rotated {
+        let sided = if two_sided {
+            MODEL_QUAD_FLAG_TWO_SIDED
+        } else {
+            0
+        };
         return Some(ModelQuad {
             positions,
             uvs,
             material,
-            flags: if two_sided {
-                MODEL_QUAD_FLAG_TWO_SIDED
-            } else {
-                0
-            },
+            flags: nearest_face(&positions).map_or(0, |face| MODEL_FACE_FLAGS[face]) | sided,
         });
     }
     let face = rotate_face(
@@ -933,12 +945,45 @@ fn quantize(
     if two_sided {
         flags |= MODEL_QUAD_FLAG_TWO_SIDED;
     }
+    if matches!(
+        components.geometry.as_deref(),
+        None | Some(FULL_BLOCK | FULL_BLOCK_V1)
+    ) && components
+        .random_offset
+        .is_none_or(block_transform::random_offset::RandomOffsetComponent::is_always_zero)
+        && preserves_unit_cube(components)
+    {
+        flags |= assets::MODEL_QUAD_FLAG_CUBE_LIGHTING;
+    }
     Some(ModelQuad {
         positions,
         uvs,
         material,
         flags,
     })
+}
+
+/// The block face a turned quad looks towards most, which its light is sampled across.
+fn nearest_face(positions: &[[i16; 3]; 4]) -> Option<usize> {
+    let edge = |corner: usize| -> [i64; 3] {
+        std::array::from_fn(|axis| {
+            i64::from(positions[corner][axis]) - i64::from(positions[0][axis])
+        })
+    };
+    let (a, b) = (edge(1), edge(3));
+    let normal = [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ];
+    let towards = |face: usize| -> i64 {
+        (0..3)
+            .map(|axis| normal[axis] * i64::from(FACE_NORMALS[face][axis]))
+            .sum()
+    };
+    (0..FACE_NORMALS.len())
+        .max_by_key(|&face| towards(face))
+        .filter(|&face| towards(face) > 0)
 }
 
 /// Model quad face codes (`1..=6` = down/up/west/east/north/south) by face index.

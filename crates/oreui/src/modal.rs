@@ -461,9 +461,9 @@ pub(super) fn local_world_modal(view: &WorldsView) -> Option<Modal<'_>> {
             close: back,
             ..Modal::text(
                 "Minecraft End User License Agreement",
-                "Default worlds run on Mojang's official Bedrock Dedicated Server, downloaded \
-                 from minecraft.net the first time you play. Accept the Minecraft EULA and \
-                 Privacy Policy to continue.",
+                "Default worlds download Mojang's Bedrock Dedicated Server. Rust BDS may download \
+                 Unastar and use data from Mojang's Bedrock and Java servers. Accept the Minecraft \
+                 EULA and Privacy Policy to continue.",
             )
         },
         Screen::Error => Modal {
@@ -476,6 +476,17 @@ pub(super) fn local_world_modal(view: &WorldsView) -> Option<Modal<'_>> {
         },
         Screen::Create if view.busy => Modal::text("Creating new world...", ""),
         Screen::Importing => Modal::text("Importing world...", ""),
+        Screen::ExportSucceeded => Modal {
+            buttons: vec![("OK".into(), Variant::Primary, back)],
+            close: back,
+            ..Modal::text(
+                "World export finished",
+                view.exported
+                    .as_ref()
+                    .map(|p| format!("Exported world to {}", p.display()))
+                    .unwrap_or_else(|| "Export finished successfully.".to_owned()),
+            )
+        },
         _ => return None,
     })
 }

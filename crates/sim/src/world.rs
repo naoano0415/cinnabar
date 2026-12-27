@@ -1,6 +1,6 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use world::{ChunkCollisionRevision, ChunkKey, ChunkStore, SubChunkKey};
 
@@ -18,15 +18,18 @@ mod door;
 mod flow;
 mod moving_block;
 mod one_way;
+mod particle_collision;
 mod pistons;
 mod selection;
 mod terrain;
 pub use actor_collider::{ActorCollider, ActorMover};
-pub use block_facts::{BlockPhysicsFacts, BlockPhysicsFlags, BlockPhysicsSample, SurfaceResponse};
-pub use camera_collision::CameraShapeCache;
+pub use block_facts::{
+    BlockPhysicsFacts, BlockPhysicsFlags, BlockPhysicsSample, PhysicsLayers, SurfaceResponse,
+};
 pub use collider_cache::ColliderCache;
-pub use contracts::CollisionWorld;
+pub use contracts::{CameraSegmentEntry, CollisionWorld};
 pub use flow::FlowBlockFacts;
+pub use particle_collision::{ParticleCollisionScan, ParticleCollisionScratch};
 pub use pistons::PistonPush;
 pub use terrain::{
     TERRAIN_EMPTY_SHAPE, TERRAIN_NO_LAYER, TerrainColumn, TerrainGeometry, TerrainSample,
@@ -55,6 +58,8 @@ use validate::{validate_facts, validate_shapes};
 pub const DEFAULT_SURFACE_FRICTION: f64 = 0.6;
 /// Maximum width, height, or depth of a collision query in blocks.
 pub const MAX_COLLISION_QUERY_EXTENT: f64 = 128.0;
+/// Coordinates up to this magnitude survive the native single-precision shape origin.
+const EXACT_COORDINATE: i32 = 1 << f32::MANTISSA_DIGITS;
 /// Inclusive coordinate bounds checked before scanning collision owner cells.
 pub(super) const COLLISION_QUERY_COORDINATE_RANGE: [f64; 2] =
     [i32::MIN as f64 + 1.0, i32::MAX as f64 - 1.0];
@@ -80,71 +85,6 @@ pub struct CollisionRegistryIdentity {
 pub struct WorldCollisionIdentity {
     pub registry: CollisionRegistryIdentity,
     pub chunks: Box<[ChunkCollisionRevision]>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorldIdentityWire {
-    protocol: u32,
-    id_space: CollisionIdSpace,
-    preg_sha256: [u8; 32],
-    chunks: Vec<ChunkRevisionWire>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ChunkRevisionWire {
-    dimension: i32,
-    x: i32,
-    z: i32,
-    revision: u64,
-}
-
-impl Serialize for WorldCollisionIdentity {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        WorldIdentityWire {
-            protocol: self.registry.protocol,
-            id_space: self.registry.id_space,
-            preg_sha256: self.registry.preg_sha256,
-            chunks: self
-                .chunks
-                .iter()
-                .map(|revision| ChunkRevisionWire {
-                    dimension: revision.chunk.dimension,
-                    x: revision.chunk.x,
-                    z: revision.chunk.z,
-                    revision: revision.revision,
-                })
-                .collect(),
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for WorldCollisionIdentity {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let wire = WorldIdentityWire::deserialize(deserializer)?;
-        Self::new(
-            CollisionRegistryIdentity {
-                protocol: wire.protocol,
-                id_space: wire.id_space,
-                preg_sha256: wire.preg_sha256,
-            },
-            wire.chunks
-                .into_iter()
-                .map(|revision| ChunkCollisionRevision {
-                    chunk: ChunkKey::new(revision.dimension, revision.x, revision.z),
-                    revision: revision.revision,
-                }),
-        )
-        .map_err(D::Error::custom)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -177,9 +117,10 @@ impl<T> CollisionQuery<T> {
 pub struct CollisionRegistry {
     identity: CollisionRegistryIdentity,
     blocks: Arc<physics_table::PhysicsTable>,
-    shape_state_ids: Arc<BTreeMap<[u8; 32], u32>>,
+    shape_state_ids: Arc<HashMap<[u8; 32], [u32; 2]>>,
     air_runtime_id: u32,
     collision_halo: [(i32, i32); 3],
+    offset_halo: [(i32, i32); 3],
     selection_halo: selection::halo::SelectionHalo,
 }
 
@@ -197,11 +138,11 @@ struct BlockPhysics {
     /// Shared among every state registered with bit-identical shapes.
     shapes: Arc<[Aabb]>,
     /// Shapes the interaction ray targets instead of `shapes` (selection boxes).
-    pick_shapes: Option<Box<[Aabb]>>,
+    pick_shapes: Option<Arc<[Aabb]>>,
     pick_rule: assets::block_shapes::PickRule,
     shape_flags: assets::block_shapes::ShapeFlags,
     selection_context: assets::block_shapes::SelectionContext,
-    contextual_selection: Box<[Aabb]>,
+    contextual_selection: Arc<[Aabb]>,
     outline: Option<Aabb>,
     connected_outline: Option<Aabb>,
     outline_context: assets::block_shapes::OutlineContext,
@@ -255,9 +196,10 @@ impl CollisionRegistry {
         Self {
             identity,
             blocks: Arc::new(physics_table::PhysicsTable::new(identity.id_space)),
-            shape_state_ids: Arc::new(BTreeMap::new()),
+            shape_state_ids: Arc::new(HashMap::new()),
             air_runtime_id: 0,
             collision_halo: [(0, 0); 3],
+            offset_halo: [(0, 0); 3],
             selection_halo: selection::halo::SelectionHalo::default(),
         }
     }
@@ -363,7 +305,7 @@ impl CollisionRegistry {
                 pick_rule: assets::block_shapes::PickRule::Always,
                 shape_flags: assets::block_shapes::ShapeFlags::empty(),
                 selection_context: assets::block_shapes::SelectionContext::Static,
-                contextual_selection: Box::new([]),
+                contextual_selection: Arc::default(),
                 outline: None,
                 connected_outline: None,
                 outline_context: assets::block_shapes::OutlineContext::Static,
@@ -558,6 +500,7 @@ pub struct LenientCollisionBoxes {
 /// Read-only collision adapter over the palette-packed world store.
 pub struct PaletteWorld<'a> {
     read_observation: Option<observation::ReadObservation>,
+    liquid_sensitive: std::sync::atomic::AtomicBool,
     unsupported_actor_selections: std::sync::atomic::AtomicU32,
     /// The client simulation tick whose piston arm progress the geometry shows.
     tick: std::sync::atomic::AtomicU64,
@@ -638,6 +581,7 @@ impl<'a> PaletteWorld<'a> {
     ) -> Self {
         Self {
             read_observation: None,
+            liquid_sensitive: std::sync::atomic::AtomicBool::new(false),
             unsupported_actor_selections: std::sync::atomic::AtomicU32::new(0),
             tick: std::sync::atomic::AtomicU64::new(store.simulation_tick()),
             pistons_settled: std::sync::atomic::AtomicBool::new(false),
@@ -888,7 +832,12 @@ impl CollisionWorld for PaletteWorld<'_> {
         origin: Vec3,
         delta: Vec3,
     ) -> Result<(Option<f64>, LenientSkipCounts), WorldQueryError> {
-        self.camera_segment_entry_lenient(origin, delta)
+        let [entry] = self.trace_camera_segments([origin], delta);
+        entry
+    }
+
+    fn camera_segment_entries(&self, origins: [Vec3; 8], delta: Vec3) -> [CameraSegmentEntry; 8] {
+        self.trace_camera_segments(origins, delta)
     }
 
     /// Reads the same layers and availability as `block_physics`, without its owned result.
@@ -909,6 +858,18 @@ impl CollisionWorld for PaletteWorld<'_> {
             visitor(facts);
         }
         Ok(())
+    }
+
+    fn sample_layers(
+        &self,
+        block: [i32; 3],
+        identity: &mut Option<WorldCollisionIdentity>,
+    ) -> Result<PhysicsLayers, WorldQueryError> {
+        self.read_layers(block, identity)
+    }
+
+    fn may_have_surface(&self, bottom: [i32; 3], top: i32, surface: SurfaceResponse) -> bool {
+        self.section_may_have_surface(bottom, top, surface)
     }
 
     fn block_physics(&self, block: [i32; 3]) -> Result<BlockPhysicsSample, WorldQueryError> {
@@ -980,3 +941,6 @@ fn convert_block_coords(
 
 #[cfg(test)]
 mod review_default_tests;
+
+#[cfg(test)]
+mod tests;

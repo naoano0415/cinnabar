@@ -119,10 +119,8 @@ impl super::ActorStore {
             .map(|actor| matches!(actor.kind, ActorKind::Player { .. }))
     }
 
-    /// Adds a linked rider to its vehicle's passenger list as vanilla's `Actor::addPassenger`
-    /// does: a player added behind a front rider that is not a known player takes the front
-    /// seat; any other rider goes to the back. A rider still unknown goes to the back until
-    /// its actor appears.
+    /// A known player takes the front seat unless another known player holds it.
+    /// All other riders, including those awaiting spawn, join at the back.
     fn add_passenger(&mut self, rider: i64, vehicle: i64) {
         let front = self
             .riding
@@ -248,5 +246,32 @@ impl super::ActorStore {
         self.riding.rider_to_ridden.clear();
         self.riding.vehicle_riders.clear();
         self.riding.tick_links.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_riders_follow_relinks_and_local_dismounts() {
+        let mut store = super::super::ActorStore::new(1, 0);
+        let link = |rider_unique_id, ridden_unique_id| ActorLinkEvent {
+            rider_unique_id,
+            ridden_unique_id,
+            dimension: 0,
+            link_type: ActorLinkType::Passenger,
+            immediate: false,
+            rider_initiated: false,
+        };
+        store.apply_link_inner(link(1, 4));
+        store.apply_link_inner(link(2, 4));
+        store.apply_link_inner(link(3, 2));
+        assert_eq!(store.riders_of(4).collect::<Vec<_>>(), [1, 2]);
+        store.riding.local_vehicle.left_rider = Some(2);
+        assert_eq!(store.riders_of(4).collect::<Vec<_>>(), [1]);
+        store.apply_link_inner(link(1, 5));
+        assert_eq!(store.riders_of(4).count(), 0);
+        assert_eq!(store.riders_of(5).next(), Some(1));
     }
 }

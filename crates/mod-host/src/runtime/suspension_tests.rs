@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::interface;
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -117,6 +118,27 @@ fn epoch_ticks_never_add_clock_reads_under_a_caller_owned_clock() {
 }
 
 #[test]
+fn moving_the_guest_out_and_back_reuses_its_store_without_allocating() {
+    let (mut instance, _ticker, _) = scheduled(&resumable_source(), 0);
+    let slot = &mut instance.store;
+    let original = std::ptr::from_ref(slot.data());
+    let mut transaction = slot.data().frame_transaction();
+    let (_, allocations) = test_alloc::count(|| {
+        for _ in 0..8 {
+            let guest = slot.suspend(transaction);
+            assert!(slot.guest.is_none());
+            assert_eq!(std::ptr::from_ref(guest.data()), original);
+            slot.data_mut().pressed = true;
+            transaction = slot.restore(guest);
+            assert!(slot.data().pressed);
+            assert_eq!(std::ptr::from_ref(slot.data()), original);
+        }
+        transaction
+    });
+    assert_eq!(allocations, 0);
+}
+
+#[test]
 fn guest_state_input_and_fuel_survive_different_yield_schedules() {
     let source = resumable_source();
     let mut fuel = Vec::new();
@@ -186,20 +208,21 @@ fn output_waits_for_successful_post_return_and_its_trap_discards_every_write() {
 fn late_frame_actions_are_dropped_but_retained_output_commits() {
     let source = crate::tests::fixture(r#"
         (local $left i32)
-        i32.const 1000 i32.const 512 call $delay
+        i32.const 1024 i32.const 8 i32.const 0 i32.const 0 i32.const 512 call $emit
         i32.const 12000 local.set $left
         (loop $work local.get $left i32.const 1 i32.sub local.tee $left br_if $work)
         i32.const 1 i32.const 4 i32.const 512 call $label
     "#, "Hello")
         .replacen("(component", r#"(component
-            (import "$GAMEPLAY" (instance $gameplay
-                (export "set-packet-delay" (func (param "delay-ms" u32) (result (result (error string)))))))
-            (alias export $gameplay "set-packet-delay" (func $delay))"#, 1)
-        .replace("(core module $code", "(core func $lower-delay (canon lower (func $delay) (memory $memory) (realloc $realloc)))\n(core module $code\n(import \"host\" \"delay\" (func $delay (param i32 i32)))")
-        .replace("(core instance $host", "(core instance $host (export \"delay\" (func $lower-delay))");
-    let source = source.replace("$GAMEPLAY", &interface("gameplay"));
+            (import "$EVENTS" (instance $events
+                (export "emit" (func (param "name" string) (param "values" (list f32))
+                    (result (result (error string)))))))
+            (alias export $events "emit" (func $emit))"#, 1)
+        .replace("(core module $code", "(core func $lower-emit (canon lower (func $emit) (memory $memory) (realloc $realloc)))\n(core module $code\n(import \"host\" \"emit\" (func $emit (param i32 i32 i32 i32 i32)))")
+        .replacen("(data (i32.const 0)", "(data (i32.const 1024) \"late.cue\")\n(data (i32.const 0)", 1)
+        .replace("(core instance $host", "(core instance $host (export \"emit\" (func $lower-emit))");
+    let source = source.replace("$EVENTS", &interface("events"));
     let (mut instance, _ticker, budget) = scheduled(&source, 2_000_000);
-    instance.store.data_mut().grants.packet_delay = true;
     assert_eq!(
         instance.run_frame_slice().unwrap(),
         CallbackOutcome::Suspended
@@ -207,7 +230,7 @@ fn late_frame_actions_are_dropped_but_retained_output_commits() {
     next_frame(&mut instance, &budget);
     finish(&mut instance, &budget).unwrap();
     assert_eq!(instance.label(), Some("ello"));
-    assert_eq!(instance.packet_delay_ms(), 0);
+    assert!(instance.take_cues().is_empty());
 }
 
 #[test]
@@ -228,6 +251,33 @@ fn world_session_and_revocation_cancel_without_an_overrun() {
         assert_eq!(instance.consecutive_frame_overruns, 0);
         assert_ne!(instance.status, InstanceStatus::Quarantined);
     }
+}
+
+/// A font or pack change never restarts a mod: its suspended callback finishes in the same guest,
+/// and the next one reads the new list.
+#[test]
+fn changed_invisible_effects_keep_a_suspended_guest() {
+    let (mut instance, _ticker, budget) = scheduled(&resumable_source(), 2_000_000);
+    instance.store.data_mut().pressed = true;
+    instance.store.data_mut().grants.player_state = true;
+    instance.set_invisible_effects(&[16]);
+    assert_eq!(
+        instance.run_frame_slice().unwrap(),
+        CallbackOutcome::Suspended
+    );
+    instance.set_invisible_effects(&[16, 23]);
+    assert!(instance.continuation.is_some());
+    assert_eq!(instance.status, InstanceStatus::Running);
+    next_frame(&mut instance, &budget);
+    finish(&mut instance, &budget).unwrap();
+    assert_eq!(instance.label(), Some("ello"));
+    let state = instance.store.data_mut();
+    assert_eq!(
+        crate::runtime::cinnabar::extension::facts::Host::read_invisible_effects(state)
+            .unwrap()
+            .unwrap(),
+        [16, 23]
+    );
 }
 
 #[test]
@@ -323,10 +373,7 @@ fn scheduled_host(
 #[test]
 fn events_coalesce_with_a_bound_independent_of_suspension_duration() {
     let (_directory, mut host, _) = suspended_host();
-    host.instance
-        .store
-        .data_mut()
-        .declared
+    Arc::make_mut(&mut host.instance.store.data_mut().declared)
         .actions
         .insert("edit".into());
     for index in 0..1024 {
@@ -481,6 +528,15 @@ fn clock_and_import_counters_are_invocation_scoped() {
         Declared::default(),
     );
     state.begin_callback();
+    assert!(state.clock.is_none());
+    state.imports_clock = true;
+    state.grants.clock = false;
+    state.begin_callback();
+    assert!(state.read_local_time().unwrap().is_err());
+    assert!(state.clock.is_none());
+    state.grants.clock = true;
+    state.begin_callback();
+    assert!(state.clock.is_some());
     let clock = state.read_local_time().unwrap().unwrap();
     let mut transaction = state.frame_transaction();
     state.clock.as_mut().unwrap().unix_ms += 1;
@@ -578,18 +634,6 @@ fn native_panel(host: &mut crate::ModHost) {
     .unwrap();
 }
 
-/// Derives interface identities from the WIT package instead of repeating its version.
-fn interface(name: &str) -> String {
-    let package = include_str!("../../../mod-api/wit/extension.wit")
-        .lines()
-        .next()
-        .unwrap()
-        .trim_start_matches("package ")
-        .trim_end_matches(';');
-    let (package, version) = package.split_once('@').unwrap();
-    format!("{package}/{name}@{version}")
-}
-
 /// Completes the current continuation through the public frame and lifecycle path.
 fn finish_host(host: &mut crate::ModHost, budget: &crate::CallbackBudget) {
     for _ in 0..256 {
@@ -600,14 +644,6 @@ fn finish_host(host: &mut crate::ModHost, budget: &crate::CallbackBudget) {
         host.frame(false).unwrap();
     }
     panic!("bounded guest did not finish through the public frame path")
-}
-
-/// Asserts the same thread-safety bounds required by the client's resource owner.
-fn resource_traits<T: Send + Sync>() {}
-
-#[test]
-fn suspended_mod_hosts_keep_the_client_resource_thread_safety_contract() {
-    resource_traits::<crate::ModHost>();
 }
 
 #[test]
@@ -646,7 +682,8 @@ fn completing_an_old_frame_keeps_new_native_edits_for_the_next_invocation() {
     );
     let received = Arc::new(AtomicU64::new(0));
     let observed = received.clone();
-    host.instance.store.call_hook(move |store, hook| {
+    let guest = host.instance.store.guest_mut();
+    guest.call_hook(move |store, hook| {
         if matches!(hook, wasmtime::CallHook::CallingWasm) {
             let controls = &store.data().controls;
             if controls
@@ -696,10 +733,7 @@ fn screen_text_edits_fence_stale_publication_even_behind_a_lifecycle_event() {
             ..Default::default()
         },
     );
-    host.instance
-        .store
-        .data_mut()
-        .declared
+    Arc::make_mut(&mut host.instance.store.data_mut().declared)
         .actions
         .insert("demo.edit".into());
     host.frame(false).unwrap();
@@ -719,5 +753,41 @@ fn screen_text_edits_fence_stale_publication_even_behind_a_lifecycle_event() {
     ));
 }
 
+/// Changing the whole interface's scale back and forth while a callback is suspended would flash.
+#[test]
+fn a_suspended_frame_holds_the_gui_scale_until_it_completes() {
+    use cinnabar::extension::presentation::Host as _;
+    let (mut instance, _ticker, budget) = scheduled(&resumable_source(), 2_000_000);
+    let state = instance.store.data_mut();
+    state.pressed = true;
+    state.grants.hud = true;
+    state.set_gui_scale(Some(2.5)).unwrap().unwrap();
+    state.presentation.commit_frame();
+    assert_eq!(
+        instance.run_frame_slice().unwrap(),
+        CallbackOutcome::Suspended
+    );
+    assert_eq!(instance.gui_scale(), Some(2.5));
+    next_frame(&mut instance, &budget);
+    assert_eq!(instance.gui_scale(), Some(2.5));
+    finish(&mut instance, &budget).unwrap();
+    assert_eq!(instance.gui_scale(), None, "the completed frame set none");
+}
+
 #[path = "suspension_tests/drawing.rs"]
 mod drawing;
+
+#[test]
+fn frame_shares_package_and_screen_data_without_restoring_native_changes() {
+    let mut native = State::new(Default::default(), String::new(), Declared::default());
+    Arc::make_mut(&mut native.asset_files).insert("texture".into(), vec![1; 1024]);
+    Arc::make_mut(&mut native.screens).view = Some("initial".into());
+    let guest = native.frame_transaction();
+    assert!(Arc::ptr_eq(&native.asset_files, &guest.asset_files));
+    assert!(Arc::ptr_eq(&native.declared, &guest.declared));
+    assert!(Arc::ptr_eq(&native.screens, &guest.screens));
+    Arc::make_mut(&mut native.screens).view = None;
+    assert_eq!(guest.screens.view.as_deref(), Some("initial"));
+    native.accept_frame(guest, false, false, 0);
+    assert!(native.screens.view.is_none());
+}

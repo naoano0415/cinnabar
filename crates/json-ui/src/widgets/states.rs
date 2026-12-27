@@ -164,6 +164,19 @@ fn set(mask: u8, index: u8, shown: bool) -> u8 {
     }
 }
 
+/// Whether hover changes which visual descendants the control shows.
+pub(crate) fn changes_on_hover(control: &ResolvedControl) -> bool {
+    let mut targets = Vec::new();
+    let identity = |(target, shown): (&ResolvedControl, bool)| (std::ptr::from_ref(target), shown);
+    let resting = writes(control, 0, false, &mut targets)
+        .into_iter()
+        .map(identity);
+    let hovered = writes(control, 1, false, &mut targets)
+        .into_iter()
+        .map(identity);
+    !resting.eq(hovered)
+}
+
 /// The ordered visibility writes for interaction `bits`, resolved so the
 /// last write to a shared target wins, as in vanilla.
 fn writes<'a>(
@@ -187,7 +200,7 @@ fn writes<'a>(
     let mut out: Vec<(&'static str, bool)> = Vec::new();
     match control.control_type.as_deref().unwrap_or("") {
         "button" | "edit_box" => {
-            let selected = bound_bool(control, "#text_edit_selected") == Some(true)
+            let selected = bound_bool(control, crate::component::TEXT_EDIT_SELECTED) == Some(true)
                 || (control.control_type.as_deref() == Some("edit_box") && focused);
             if locked {
                 let has_locked = prop_str(control, "locked_control").is_some();

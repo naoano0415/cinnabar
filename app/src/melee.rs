@@ -3,13 +3,13 @@
 //! One attack per press; a held button never re-attacks. Swings obey the
 //! half-swing guard shared with survival mining.
 
-use crate::runtime::network::resource_packs::PackApplication;
 use bevy::{
     ecs::system::SystemParam,
     prelude::{Query, Real, Res, ResMut, Resource, Time, Window, With},
     window::PrimaryWindow,
 };
 use client_interaction::melee::{MeleeRuntime, SwingTracker};
+use client_packs::resource_packs::PackApplication;
 use client_runtime::network::NetworkHandle;
 use semantic_input::Action;
 
@@ -19,7 +19,6 @@ pub(crate) mod hover;
 pub(crate) mod ordered;
 mod requested_breaks;
 pub(crate) mod server_swings;
-use crosshair::resolve_crosshair;
 
 use crate::interaction_override::ModInteraction;
 use client_shell::ui_resources::UiRuntimeResource;
@@ -140,13 +139,9 @@ pub(crate) fn prepare_melee(
     }
     target.attack = None;
     target.hover = None;
-    target
-        .frames
-        .publish(&context, movement.position_authority_identity().1);
-    let picked = resolve_crosshair(
+    let picked = target.frames.prepare(
         &player_runtime,
         &context,
-        &target.frames,
         movement.position_authority_identity().1,
     );
     target.prepared = picked.and(identity);
@@ -161,7 +156,12 @@ pub(crate) fn prepare_melee(
             capture: picked.capture,
             snapshot: gameplay::entity_hover::HoverSnapshot {
                 actor: picked.hover,
-                held_item: hover::held_item_key(&player_runtime, &context.client_world),
+                held_item: context.client_world.stream().map_or((0, 0), |stream| {
+                    gameplay::entity_hover::held_item_key(
+                        player_runtime.selected_stack(),
+                        stream.authority(),
+                    )
+                }),
             },
         });
     }
@@ -506,13 +506,9 @@ pub(crate) fn selected_attack_timing<'a>(
     player: &client_state::PlayerRuntime,
     world: &'a ClientWorld,
 ) -> Option<&'a protocol::ItemAttackTiming> {
-    let stream = world.stream()?;
-    let item = stream
-        .authority()
-        .canonical_item_stack(player.selected_backing_stack()?)?;
-    stream
-        .authority()
-        .item_attack_timing(item.identifier.as_deref()?)
+    let authority = world.stream()?.authority();
+    let identifier = authority.stack_identifier(player.selected_backing_stack()?)?;
+    authority.item_attack_timing(&identifier)
 }
 
 #[cfg(test)]

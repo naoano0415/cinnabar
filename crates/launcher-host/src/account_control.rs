@@ -5,8 +5,8 @@ use std::sync::Arc;
 use launcher::menu::{
     auth::AuthState,
     view::{
-        JoinStage, MenuFriendCard, MenuHome, MenuProfile, MenuRealmCard, MenuServerCard, PingInfo,
-        ServerDetails, ServerTrustPrompt,
+        JoinStage, MenuFriendCard, MenuHome, MenuLanCard, MenuProfile, MenuRealmCard,
+        MenuServerCard, ServerDetails, ServerTrustPrompt,
     },
 };
 
@@ -30,6 +30,10 @@ pub type RealmLeaveResponse = (u64, Result<(), ()>);
 pub trait AccountControl {
     /// `account_status.v1`: the current sign-in state, when known.
     fn account_status(&mut self) -> Option<AuthState>;
+    /// The signed-in account's XUID, known before its profile loads.
+    fn account_xuid(&mut self) -> Option<String> {
+        None
+    }
     /// Changes whenever the account identity or sign-in state retires its data.
     fn account_generation(&mut self) -> Option<u64> {
         None
@@ -38,6 +42,14 @@ pub trait AccountControl {
     fn realms(&mut self) -> Option<Vec<MenuRealmCard>>;
     /// `friends_list.v1`: friend worlds, or `None` while unavailable.
     fn friends(&mut self) -> Option<Vec<MenuFriendCard>>;
+    /// Browses the local network through `lan_worlds.v1` only while the Worlds tab shows.
+    fn set_lan_worlds_visible(&mut self, _visible: bool) {}
+    /// The latest `lan_worlds.v1` list, delivered once per change.
+    fn lan_worlds(&mut self) -> Option<Vec<MenuLanCard>> {
+        None
+    }
+    /// Whether a menu that can show the realm and friend lists is open, which keeps them fresh.
+    fn set_catalogs_shown(&mut self, _shown: bool) {}
     /// `sign_out.v1`; `true` once the core accepted it.
     fn sign_out(&mut self) -> bool;
     /// The next pending account event, if any.
@@ -62,8 +74,8 @@ pub trait AccountControl {
     fn report_message(&mut self, _event: bridge::MessageEvent) {}
     /// The server rows `ping.v1` keeps fresh while the launcher shows them, sent every frame.
     fn set_ping_targets(&mut self, _targets: Arc<[String]>) {}
-    /// Pongs from the latest ping round, keyed by address.
-    fn pings(&mut self) -> Option<Vec<(String, PingInfo)>> {
+    /// Pongs received since the last poll.
+    fn pings(&mut self) -> Option<Vec<bridge::ServerPing>> {
         None
     }
     /// The core's stage of preparing the current join; `None` once it hands over.

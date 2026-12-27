@@ -73,9 +73,9 @@ pub use dropped_item::{DroppedItemBlock, DroppedItemCube, DroppedItemSprite, OPA
 pub use dynamic_resolution::{DynamicResolution, FrameEvidence, ResolutionLimits};
 pub use entity_shadow::{
     EntityShadow, EntityShadowFrame, EntityShadowParams, MAX_ENTITY_SHADOWS,
-    SHADOW_VOLUME_BOTTOM_RADIUS, SHADOW_VOLUME_BOTTOM_Y, SHADOW_VOLUME_SIDES,
-    SHADOW_VOLUME_TOP_RADIUS, SHADOW_VOLUME_TOP_Y, SHADOW_VOLUME_VERTICES, entity_shadow_colour,
-    shadow_screen_rect, shadow_volume_mesh, unit_volume_contains,
+    SHADOW_VOLUME_BOTTOM_RADIUS, SHADOW_VOLUME_BOTTOM_Y, SHADOW_VOLUME_INDICES,
+    SHADOW_VOLUME_SIDES, SHADOW_VOLUME_TOP_RADIUS, SHADOW_VOLUME_TOP_Y, SHADOW_VOLUME_VERTICES,
+    entity_shadow_colour, shadow_volume_mesh, unit_volume_contains, visible_shadows,
 };
 pub use frame_latency::{FrameLatencyPolicy, FrameWorkSample};
 pub use frame_pacing::{
@@ -83,8 +83,8 @@ pub use frame_pacing::{
     effective_frame_rate,
 };
 pub use item_geometry::{
-    HELD_SPRITE_BOUNDS, extruded_sprite_vertices, held_sprite_vertices,
-    sampled_sprite_vertex_count, textured_cube_vertices,
+    HELD_SPRITE_BOUNDS, HELD_SPRITE_MINIMUM_ALPHA, cut_out_alpha, extruded_sprite_vertices,
+    held_sprite_vertices, sampled_sprite_vertex_count, textured_cube_vertices,
 };
 pub use nametag::{
     MAX_NAMETAG_RECORDS, NAMETAG_ALPHA_CUTOFF, NAMETAG_ANNOTATION_TEXT, NAMETAG_ATLAS_SIDE,
@@ -106,7 +106,7 @@ pub use ui::{
     UI_STYLE_ADDITIVE, UI_STYLE_COLOR_MASK, UI_STYLE_GLINT, UI_STYLE_PARTICLE,
     UI_STYLE_RADIAL_GRADIENT, UiRenderBatch, UiRenderInput, UiRenderReject, UiRenderRejectReason,
     UiRenderScene, UiRenderStats, UiRenderStatsSnapshot, UiRenderTextureArray, UiRenderVertex,
-    UiScissor, ui_particle_uv,
+    UiScissor, UiVertexBuffers, ui_particle_uv,
 };
 pub use ui_textures::{
     MAX_UI_ART_PAGES, MAX_UI_DYNAMIC_PAGES, MAX_UI_MODEL_ATLAS_PAGES, MAX_UI_NATIVE_SHEET_BYTES,
@@ -127,49 +127,6 @@ pub use visibility::{
     ExtractedCameraIdentity, GraphicsAdapterMetadata, OpaqueDrawMode, VisibilityDiagnosticSnapshot,
     VisibilityKeyDelta, VisibilityKeyDigest,
 };
-
-/// Enhanced is disabled until the GPU faults and system freezes are resolved.
-/// Ordinary settings, launch flags and camera components cannot override this switch.
-pub const ENHANCED_RENDERING_ENABLED: bool = false;
-
-#[cfg(feature = "enhanced-diagnostics")]
-static ENHANCED_DIAGNOSTIC: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Maximum offscreen or hidden viewport admitted for development diagnostics.
-#[cfg(feature = "enhanced-diagnostics")]
-pub const ENHANCED_DIAGNOSTIC_MAX_VIEWPORT: [u32; 2] = [320, 240];
-
-/// Allows an explicitly configured, bounded diagnostic process to exercise the renderer.
-/// The caller must establish an offscreen or hidden target before creating render plugins.
-#[cfg(feature = "enhanced-diagnostics")]
-pub fn enable_enhanced_diagnostics(viewport: [u32; 2]) -> Result<(), &'static str> {
-    if viewport
-        .into_iter()
-        .zip(ENHANCED_DIAGNOSTIC_MAX_VIEWPORT)
-        .any(|(size, maximum)| size == 0 || size > maximum)
-    {
-        return Err("Enhanced diagnostics require a nonzero viewport within the diagnostic limit");
-    }
-    ENHANCED_DIAGNOSTIC.store(true, std::sync::atomic::Ordering::Release);
-    Ok(())
-}
-
-/// Reports whether this process explicitly admitted the bounded diagnostic path.
-#[cfg(feature = "enhanced-diagnostics")]
-#[must_use]
-pub fn enhanced_diagnostics_enabled() -> bool {
-    ENHANCED_DIAGNOSTIC.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// Resolves the production switch and the separately compiled diagnostic admission.
-pub fn enhanced_rendering_enabled() -> bool {
-    #[cfg(feature = "enhanced-diagnostics")]
-    if enhanced_diagnostics_enabled() {
-        return true;
-    }
-    ENHANCED_RENDERING_ENABLED
-}
 
 #[cfg(test)]
 #[global_allocator]
@@ -201,7 +158,7 @@ pub use actor::{
     MAX_ACTOR_GPU_PIXEL_BYTES, MAX_ACTOR_TEXTURE_PAGES, PagePixels,
 };
 pub use actor::{ActorRigVertexSegments, share_identical_vertices};
-pub use actor::{ActorSkinResidency, ResidentSkin, pack_skin_slot};
+pub use actor::{ActorSkinResidency, ResidentSkin, SkinFaces, pack_skin_slot};
 pub use actor::{GlintTexture, ITEM_GLINT_UV_SCALE};
 pub use block_entity::BeaconModel;
 pub use block_entity::ChalkboardModel;
@@ -280,4 +237,4 @@ pub use block_entity::block_matrix;
 pub use weather::ColumnSampler;
 
 mod actor_bindings;
-pub use actor_bindings::{ActorAttachmentBindings, CapeBoneBinding};
+pub use actor_bindings::{ActorAttachmentBindings, BipedBones, CapeBoneBinding};

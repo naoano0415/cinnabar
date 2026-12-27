@@ -3,6 +3,7 @@
 use super::arena::{INITIAL_ARENA_CAPACITIES, INITIAL_INDIRECT_CAPACITY, SharedBiomeRanges};
 use super::telemetry::ArenaMemoryTelemetry;
 use crate::chunk::*;
+use crate::gpu_allocation::{initialize, initialized_buffer};
 
 /// Shared allocation label for identity-offset storage and its recovery telemetry.
 pub(in crate::chunk::gpu) const IDENTITY_VERTEX_OFFSETS_LABEL: &str =
@@ -27,32 +28,6 @@ pub(super) fn terrain_buffer(
     memory.host_visible_attempts = memory.host_visible_attempts.saturating_add(1);
     descriptor.usage |= BufferUsages::MAP_WRITE;
     crate::gpu_allocation::buffer(device, &descriptor).map(|buffer| (buffer, true))
-}
-
-/// Validates allocation before touching its initial mapping, then leaves the buffer unmapped.
-fn initialize(buffer: &Buffer, contents: &[u8]) -> Option<()> {
-    buffer
-        .get_mapped_range_mut(..)
-        .ok()?
-        .slice(..contents.len())
-        .copy_from_slice(contents);
-    buffer.unmap();
-    Some(())
-}
-
-/// Creates a nonempty initialized buffer without mapping a failed allocation.
-fn initialized_buffer(device: &RenderDevice, init: &BufferInitDescriptor<'_>) -> Option<Buffer> {
-    let buffer = crate::gpu_allocation::buffer(
-        device,
-        &BufferDescriptor {
-            label: init.label,
-            size: (init.contents.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
-            usage: init.usage,
-            mapped_at_creation: true,
-        },
-    )?;
-    initialize(&buffer, init.contents)?;
-    Some(buffer)
 }
 
 /// Checks the minimal indirect allocation before it can be installed in a replacement arena.
@@ -188,7 +163,7 @@ impl ChunkGpuArena {
             limits,
             free_quads: FreeRanges::default(),
             free_geometry_stream_words: FreeRanges::default(),
-            free_origins: Vec::new(),
+            free_origins: default(),
             free_biomes: FreeRanges::default(),
             shared_biome_ranges: SharedBiomeRanges::default(),
             allocations: ResidentAllocations::default(),
@@ -202,7 +177,7 @@ impl ChunkGpuArena {
                 MAX_TRANSPARENT_RETIRED_BYTES,
             ),
             migration: None,
-            growth_blocked: false,
+            growth: default(),
             release_revision: 0,
             tint_cache: Default::default(),
             memory: Default::default(),

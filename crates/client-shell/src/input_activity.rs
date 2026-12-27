@@ -13,11 +13,10 @@ use bevy::{
         mouse::MouseButton,
         touch::{TouchPhase, Touches},
     },
-    math::Vec2,
     prelude::{Local, Query, Res, With},
-    window::{PrimaryWindow, Window, WindowEvent},
+    window::{PrimaryWindow, RawCursorMoved, Window, WindowEvent},
 };
-use client_state::{ConnectedPhysicalDevices, ScreenFocus};
+use client_state::{ConnectedPhysicalDevices, EffectiveGameplayInputMode, ScreenFocus};
 use semantic_input::InputMode;
 
 /// Stick deflection that counts as a directional press (needs native measurement).
@@ -79,9 +78,11 @@ pub fn raw_input_activity(input: RawInput) -> bool {
 #[derive(SystemParam)]
 pub struct UsedDevice<'w, 's> {
     focus: Option<Res<'w, ScreenFocus>>,
+    gameplay: Option<Res<'w, EffectiveGameplayInputMode>>,
     physical: Option<Res<'w, ConnectedPhysicalDevices>>,
     events: Option<Res<'w, Messages<WindowEvent>>>,
     read: Local<'s, MessageCursor<WindowEvent>>,
+    mouse: Local<'s, PhysicalMouse>,
     gamepads: Query<'w, 's, &'static Gamepad>,
     window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     /// A screen owned input last frame.
@@ -93,13 +94,8 @@ pub struct UsedDevice<'w, 's> {
 }
 
 impl UsedDevice<'_, '_> {
-    /// The mode in use: gameplay's `routed` one, or under a screen the last device used, none on
-    /// an idle frame. A screen releases the cursor, so the gameplay router no longer hears the
-    /// keyboard and mouse and can report a gamepad that is merely connected. Its sample for the
-    /// frame a screen closes predates the close, so that frame still counts as the screen's.
-    ///
-    /// iOS always uses the last device, starting with touch: its router samples a keyboard and
-    /// mouse on every gameplay frame, connected or not, and falls back to them between touches.
+    /// Screens own input through the frame they close. Gameplay uses the mobile HUD mode
+    /// where available and the routed device elsewhere.
     pub fn mode(&mut self, routed: Option<InputMode>) -> Option<InputMode> {
         self.mode_on(std::env::consts::OS, routed)
     }
@@ -108,17 +104,26 @@ impl UsedDevice<'_, '_> {
     fn mode_on(&mut self, os: &str, routed: Option<InputMode>) -> Option<InputMode> {
         // Read every frame, so input from before a screen opened never counts under it.
         let used = self.used(os);
-        if os == "ios" {
-            let last = used.or(*self.last).unwrap_or(InputMode::Touch);
-            *self.last = Some(last);
-            return Some(last);
-        }
         let screen = self
             .focus
             .as_deref()
             .is_some_and(|focus| focus.menu_visible || focus.ui_focused || focus.absorbs_input);
         let was_screen = std::mem::replace(&mut *self.screen, screen);
-        if screen || was_screen { used } else { routed }
+        let current = if screen || was_screen {
+            used
+        } else if let Some(mode) = self.gameplay.as_deref() {
+            Some(mode.0)
+        } else if os == "ios" {
+            used
+        } else {
+            routed
+        };
+        if os == "ios" {
+            let last = current.or(*self.last).unwrap_or(InputMode::Touch);
+            *self.last = Some(last);
+            return Some(last);
+        }
+        current
     }
 
     /// The device used this frame; a window event wins over a gamepad.
@@ -135,8 +140,9 @@ impl UsedDevice<'_, '_> {
         let window = self.events.as_deref().and_then(|events| {
             self.read
                 .read(events)
-                .filter(|event| !(typed_backspace && is_backspace(event)))
-                .filter_map(|event| window_device(event, keyboard))
+                .filter_map(|event| {
+                    window_device(event, keyboard, typed_backspace, &mut self.mouse)
+                })
                 .last()
         });
         let deflected = self
@@ -152,39 +158,63 @@ impl UsedDevice<'_, '_> {
     }
 }
 
-/// Whether a window event is the Backspace key.
-fn is_backspace(event: &WindowEvent) -> bool {
-    matches!(event, WindowEvent::KeyboardInput(key) if key.key_code == KeyCode::Backspace)
+/// Excludes system gestures and the Backspace sent by the iOS touch keyboard.
+pub fn physical_key(key: KeyCode, typed_backspace: bool) -> bool {
+    match key {
+        KeyCode::Unidentified(_) => false,
+        KeyCode::Backspace => !typed_backspace,
+        _ => true,
+    }
 }
 
 /// The device behind a window event that shows the player using it.
-fn window_device(event: &WindowEvent, keyboard: bool) -> Option<InputMode> {
+fn window_device(
+    event: &WindowEvent,
+    keyboard: bool,
+    typed_backspace: bool,
+    mouse: &mut PhysicalMouse,
+) -> Option<InputMode> {
     match event {
         WindowEvent::TouchInput(touch) if touch.phase == TouchPhase::Started => {
             Some(InputMode::Touch)
         }
-        // Unidentified keys include the platform Back gesture.
         WindowEvent::KeyboardInput(key)
             if keyboard
                 && key.state == ButtonState::Pressed
                 && !key.repeat
-                && !matches!(key.key_code, KeyCode::Unidentified(_)) =>
+                && physical_key(key.key_code, typed_backspace) =>
         {
             Some(InputMode::KeyboardMouse)
         }
-        event if physical_mouse_used(event) => Some(InputMode::KeyboardMouse),
+        event if mouse.used(event) => Some(InputMode::KeyboardMouse),
         _ => None,
     }
 }
 
-/// Whether a window event is a physical mouse moving, pressing or scrolling. winit repeats the
-/// unchanged cursor position with each uncaptured button change, so only a real move counts.
-pub fn physical_mouse_used(event: &WindowEvent) -> bool {
-    match event {
-        WindowEvent::CursorMoved(moved) => moved.delta.is_none_or(|delta| delta != Vec2::ZERO),
-        WindowEvent::MouseWheel(_) => true,
-        WindowEvent::MouseButtonInput(input) => input.state == ButtonState::Pressed,
-        _ => false,
+/// Winit repeats the last cursor position with uncaptured button changes.
+#[derive(Default)]
+pub struct PhysicalMouse(Option<RawCursorMoved>);
+
+impl PhysicalMouse {
+    /// Tracks ordered events and counts only motion, presses and scrolling as mouse use.
+    pub fn used(&mut self, event: &WindowEvent) -> bool {
+        match event {
+            WindowEvent::CursorMoved(moved) => {
+                self.0.replace(moved.clone()).as_ref() != Some(moved)
+            }
+            WindowEvent::CursorLeft(left)
+                if self
+                    .0
+                    .as_ref()
+                    .is_some_and(|last| last.window == left.window) =>
+            {
+                self.0 = None;
+                false
+            }
+            WindowEvent::MouseWheel(_) => true,
+            WindowEvent::MouseButtonInput(input) => input.state == ButtonState::Pressed,
+            _ => false,
+        }
     }
 }
 

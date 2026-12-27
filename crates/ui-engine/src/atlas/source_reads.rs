@@ -93,6 +93,12 @@ impl Drop for SourceReads {
 }
 
 impl SourceReads {
+    #[cfg(test)]
+    pub(super) fn completion(&self, key: String, source: Source) -> impl FnOnce() + use<> {
+        let sender = self.state.borrow().sender.clone();
+        move || sender.try_send((key, Some(source))).unwrap()
+    }
+
     /// Starts one large entry without reading or decompressing it on the requesting thread.
     pub(super) fn request(
         &self,
@@ -140,6 +146,12 @@ impl SourceReads {
     pub(super) fn in_flight(&self) -> bool {
         let state = self.state.borrow();
         state.pending.is_some() && state.receiver.is_empty() && state.retry.is_none()
+    }
+
+    /// Whether a full worker queue refused the last job, which the next collection submits again.
+    #[cfg(test)]
+    pub(super) fn refused(&self) -> bool {
+        self.state.borrow().retry.is_some()
     }
 
     /// Delivers readiness once and retries a request deferred by another pack's queue occupancy.

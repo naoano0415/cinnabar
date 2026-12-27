@@ -87,13 +87,12 @@ fn actor_pixels(gpu: &Gpu, coverage: bool, samples: u32) -> Vec<u8> {
             ..Default::default()
         },
         actor_raster::RasterScene {
-            clip_from_world: clip,
+            view: &crate::gpu_snapshot::view(clip, eye),
             world_from_actor: [
                 [1.0, 0.0, 0.0, 0.0],
                 [0.0, 1.0, 0.0, 0.0],
                 [0.0, 0.0, 1.0, 0.0],
             ],
-            camera_position: eye,
             texture_size: [64, 64],
             texels: &texels,
         },
@@ -141,6 +140,7 @@ fn texture(
             | TextureUsages::TEXTURE_BINDING
             | TextureUsages::RENDER_ATTACHMENT
             | TextureUsages::COPY_SRC,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     queue.profiled_write_texture(
@@ -242,6 +242,7 @@ fn composed(
         usage: TextureUsages::RENDER_ATTACHMENT
             | TextureUsages::COPY_SRC
             | TextureUsages::TEXTURE_BINDING,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let output_view = output.create_view(&default());

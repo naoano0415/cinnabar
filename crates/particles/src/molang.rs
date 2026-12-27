@@ -1,12 +1,28 @@
 //! Molang subset particle definitions use: arithmetic, ternaries, `math.*`, `variable.*`,
 //! `temp.*`, `query.*`, `return` and assignments. Variables are interned per effect so a
-//! particle's state is a dense `Vec<f32>`; a NaN slot is "unassigned" and reads as 0.
+//! particle's state uses dense slots. A NaN slot is "unassigned" and reads as 0.
 
 use std::{collections::BTreeMap, sync::Arc};
 mod bytecode;
 mod interner;
 mod query_support;
 pub use interner::Interner;
+
+/// Variable storage for both the emitter and each particle's private copy.
+pub(crate) trait Variables: std::ops::Deref<Target = [f32]> {
+    /// Unassigned slots between writes retain the Molang NaN sentinel.
+    fn set(&mut self, slot: u16, value: f32);
+}
+
+impl Variables for Vec<f32> {
+    fn set(&mut self, slot: u16, value: f32) {
+        let index = usize::from(slot);
+        if index >= self.len() {
+            self.resize(index + 1, f32::NAN);
+        }
+        self[index] = value;
+    }
+}
 
 pub const V_PARTICLE_AGE: u16 = 0;
 pub const V_PARTICLE_LIFETIME: u16 = 1;
@@ -84,7 +100,21 @@ pub struct Queries {
     /// Potion swirl colour, linear 0..1 RGBA.
     pub spell_color: [f32; 4],
     /// Named actor queries supplied by the host for a bound controller emitter.
-    pub actor: Option<Arc<BTreeMap<Box<str>, f32>>>,
+    pub actor: Option<Arc<BTreeMap<ActorQuery, f32>>>,
+}
+
+/// An actor query a script reads, by its lowercase name and constant arguments.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ActorQuery {
+    pub name: Box<str>,
+    pub arguments: Box<[QueryArgument]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum QueryArgument {
+    /// The bits of an `f32`, so a query can key a map.
+    Number(u32),
+    Text(Box<str>),
 }
 
 #[derive(Clone, Debug)]
@@ -95,7 +125,7 @@ enum Query {
     GroundSpeed,
     FrameAlpha,
     SpellColor(usize),
-    Named(Box<str>),
+    Named(ActorQuery),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +182,9 @@ impl Program {
     /// Parses `source`; unparseable text yields `None` (vanilla evaluates it as 0).
     #[must_use]
     pub fn parse(source: &str, interner: &mut Interner) -> Option<Self> {
-        parse_statements(source, interner).map(|statements| Self::compile(&statements))
+        let program = Self::compile(&parse_statements(source, interner)?);
+        interner.reads_in_water |= program.code.reads_in_water();
+        Some(program)
     }
 
     /// Lowers parsed statements; a lone number short-circuits evaluation.
@@ -168,7 +200,7 @@ impl Program {
     }
 
     /// Runs the program; the result is the `return` value or the last statement's value.
-    pub fn eval(&self, vars: &mut Vec<f32>, rng: &mut Rng, queries: &Queries) -> f32 {
+    pub fn eval(&self, vars: &mut impl Variables, rng: &mut Rng, queries: &Queries) -> f32 {
         if let Some(value) = self.constant {
             return value;
         }
@@ -208,6 +240,7 @@ fn parse_statements(source: &str, interner: &mut Interner) -> Option<Vec<Expr>> 
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
     Num(f32),
+    Text(String),
     Ident(String),
     Plus,
     Minus,
@@ -271,11 +304,12 @@ fn lex(source: &str) -> Option<Vec<Token>> {
             }
             '\'' => {
                 i += 1;
+                let start = i;
                 while i < chars.len() && chars[i] != '\'' {
                     i += 1;
                 }
+                tokens.push(Token::Text(chars[start..i].iter().collect()));
                 i += 1;
-                tokens.push(Token::Num(0.0));
                 continue;
             }
             '+' => tokens.push(Token::Plus),
@@ -511,6 +545,10 @@ impl Parser<'_> {
                 self.at += 1;
                 Some(Expr::Num(value))
             }
+            Token::Text(_) => {
+                self.at += 1;
+                Some(Expr::Num(0.0))
+            }
             Token::LParen => {
                 self.at += 1;
                 let inner = self.expr()?;
@@ -519,6 +557,11 @@ impl Parser<'_> {
             Token::Ident(name) => {
                 self.at += 1;
                 let lower = name.to_ascii_lowercase();
+                if let Some(name) = query_name(&lower)
+                    && let Some(arguments) = self.constant_arguments()
+                {
+                    return Some(self.actor_query(name, arguments));
+                }
                 if self.eat(&Token::LParen) {
                     let mut args = Vec::new();
                     if !self.eat(&Token::RParen) {
@@ -557,11 +600,11 @@ impl Parser<'_> {
         {
             return Some(Expr::Temp(self.temp_slot(key)?));
         }
-        if let Some(key) = lower
-            .strip_prefix("query.")
-            .or_else(|| lower.strip_prefix("q."))
-        {
-            return Some(Expr::Query(query(key)));
+        if let Some(key) = query_name(lower) {
+            return Some(match builtin_query(key) {
+                Some(builtin) => Expr::Query(builtin),
+                None => self.actor_query(key, Box::default()),
+            });
         }
         if lower == "math.pi" {
             return Some(Expr::Num(std::f32::consts::PI));
@@ -575,14 +618,68 @@ impl Parser<'_> {
         Some(Expr::Num(0.0))
     }
 
+    /// Retains a query for the host to answer from the emitter's actor.
+    fn actor_query(&mut self, name: &str, arguments: Box<[QueryArgument]>) -> Expr {
+        let query = ActorQuery {
+            name: name.into(),
+            arguments,
+        };
+        self.interner.require(&query);
+        Expr::Query(Query::Named(query))
+    }
+
+    /// Reads a parenthesized list of numbers and strings; anything else consumes nothing.
+    fn constant_arguments(&mut self) -> Option<Box<[QueryArgument]>> {
+        let start = self.at;
+        let arguments = self.constant_list();
+        if arguments.is_none() {
+            self.at = start;
+        }
+        arguments
+    }
+
+    fn constant_list(&mut self) -> Option<Box<[QueryArgument]>> {
+        let mut arguments = Vec::new();
+        if !self.eat(&Token::LParen) {
+            return None;
+        }
+        if self.eat(&Token::RParen) {
+            return Some(arguments.into());
+        }
+        loop {
+            let negative = self.eat(&Token::Minus);
+            arguments.push(match self.peek()?.clone() {
+                Token::Num(value) => {
+                    QueryArgument::Number(if negative { -value } else { value }.to_bits())
+                }
+                Token::Text(text) if !negative => QueryArgument::Text(text.into()),
+                _ => return None,
+            });
+            self.at += 1;
+            if self.eat(&Token::RParen) {
+                return Some(arguments.into());
+            }
+            if !self.eat(&Token::Comma) {
+                return None;
+            }
+        }
+    }
+
     fn fold_call(func: Option<assets::entity::MolangFunction>, args: Vec<Expr>) -> Expr {
         Expr::Call(func, args)
     }
 }
 
-/// Resolves built-in queries and retains other numeric actor query names.
-fn query(name: &str) -> Query {
-    match name {
+/// The name after a query's prefix, for a lowercase reference to one.
+fn query_name(lower: &str) -> Option<&str> {
+    lower
+        .strip_prefix("query.")
+        .or_else(|| lower.strip_prefix("q."))
+}
+
+/// Queries every emitter answers without asking the host for its actor's.
+fn builtin_query(name: &str) -> Option<Query> {
+    Some(match name {
         "is_in_water" => Query::IsInWater,
         "is_in_water_or_rain" => Query::IsInWaterOrRain,
         "is_baby" => Query::IsBaby,
@@ -592,8 +689,8 @@ fn query(name: &str) -> Query {
         "spellcolor.g" | "spellcolor.green" => Query::SpellColor(1),
         "spellcolor.b" | "spellcolor.blue" => Query::SpellColor(2),
         "spellcolor.a" | "spellcolor.alpha" => Query::SpellColor(3),
-        _ => Query::Named(name.into()),
-    }
+        _ => return None,
+    })
 }
 
 /// Resolves math spellings through the shared function vocabulary.
@@ -611,6 +708,44 @@ mod tests {
         let program = Program::parse(source, &mut interner).expect("parses");
         let mut vars = vec![f32::NAN; interner.len()];
         program.eval(&mut vars, &mut Rng::new(1), &Queries::default())
+    }
+
+    #[test]
+    fn scripts_read_actor_queries_by_their_constant_arguments() {
+        let mut interner = Interner::with_builtins();
+        let source = "q.property('test:liquid') + query.property('test:other', -1) + q.variant";
+        let program = Program::parse(source, &mut interner).expect("parses");
+        let required: Vec<_> = interner.actor_queries().iter().cloned().collect();
+        let text = |name: &str| QueryArgument::Text(name.into());
+        assert_eq!(
+            required
+                .iter()
+                .map(|query| (query.name.as_ref(), query.arguments.to_vec()))
+                .collect::<Vec<_>>(),
+            [
+                ("property", vec![text("test:liquid")]),
+                (
+                    "property",
+                    vec![
+                        text("test:other"),
+                        QueryArgument::Number((-1.0f32).to_bits())
+                    ]
+                ),
+                ("variant", vec![]),
+            ]
+        );
+        let queries = Queries {
+            actor: Some(Arc::new(
+                required.into_iter().zip([4.0, 20.0, 100.0]).collect(),
+            )),
+            ..Queries::default()
+        };
+        assert_eq!(
+            program.eval(&mut Vec::new(), &mut Rng::new(1), &queries),
+            124.0
+        );
+        assert_eq!(run(source), 0.0);
+        assert_eq!(run("q.property(math.pi) + 2"), 2.0);
     }
 
     #[test]

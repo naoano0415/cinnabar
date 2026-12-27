@@ -265,15 +265,14 @@ fn local_use_decides_interaction_placement_or_nothing() {
     assert_eq!(place(&block, [2, 64, 0], 4, &grass), LocalUse::Place);
     assert_eq!(place(&block, [0, 64, 0], 4, &grass), LocalUse::Nothing);
     // Interactive blocks succeed unless sneaking with an item.
-    let chest = surroundings("minecraft:chest", "minecraft:air");
-    assert_eq!(place(&empty, [2, 63, 0], 1, &chest), LocalUse::Interact);
-    assert_eq!(place(&block, [2, 63, 0], 1, &chest), LocalUse::Interact);
-    let sneaking = UseSurroundings {
-        sneaking: true,
-        ..chest
-    };
-    assert_eq!(place(&block, [2, 63, 0], 1, &sneaking), LocalUse::Place);
-    assert_eq!(place(&empty, [2, 63, 0], 1, &sneaking), LocalUse::Interact);
+    for name in ["minecraft:chest", "minecraft:crafting_table"] {
+        let mut around = surroundings(name, "minecraft:air");
+        assert_eq!(place(&empty, [2, 63, 0], 1, &around), LocalUse::Interact);
+        assert_eq!(place(&block, [2, 63, 0], 1, &around), LocalUse::Interact);
+        around.sneaking = true;
+        assert_eq!(place(&block, [2, 63, 0], 1, &around), LocalUse::Place);
+        assert_eq!(place(&empty, [2, 63, 0], 1, &around), LocalUse::Interact);
+    }
     let iron = surroundings("minecraft:iron_door", "minecraft:air");
     assert_eq!(place(&empty, [2, 63, 0], 1, &iron), LocalUse::Nothing);
 }
@@ -361,6 +360,74 @@ fn interactive_blocks_take_the_use_press_even_when_their_use_fails() {
         block_fact("minecraft:stone"),
         false
     ));
+}
+
+#[test]
+fn held_pose_waits_for_the_press_and_respects_block_priority() {
+    let sword = verified(network_item(3, 0));
+    let caps = GameModeCapabilities::for_mode(PlayerGameMode::Survival);
+    let clock = clock(1_000, 0.0);
+    let mut runtime = BlockUseRuntime::default();
+    for (name, sneaking, suppressed) in [
+        ("minecraft:chest", false, true),
+        ("minecraft:chest", true, false),
+        ("minecraft:jukebox", false, true),
+        ("minecraft:stone", false, false),
+    ] {
+        runtime.forget_press_resolution();
+        assert!(runtime.observe_use(true, true, false, false));
+        assert!(runtime.suppresses_held_pose());
+        let mut around = surroundings(name, "minecraft:air");
+        around.sneaking = sneaking;
+        runtime.record(
+            ItemUseTrigger::PlayerInput,
+            clock.now,
+            1,
+            LocalUse::resolve(&sword, [2, 63, 0], 1, &around, &caps),
+            super::block_takes_use_press(around.clicked, sneaking),
+            clock,
+        );
+        runtime.clear_press();
+        runtime.admit_stop(true);
+        assert_eq!(
+            runtime.suppresses_held_pose(),
+            suppressed,
+            "{name}, sneaking={sneaking}"
+        );
+    }
+}
+
+#[test]
+fn a_repeat_interaction_suppresses_only_the_pose_until_the_next_press() {
+    use ItemUseTrigger::{PlayerInput, SimulationTick};
+    let mut runtime = BlockUseRuntime::default();
+    let authority = PositionAuthorityGeneration::new(1);
+    runtime.synchronize((SessionGeneration::new(1), authority));
+    let clock = clock(1_000, 0.0);
+    runtime.record(PlayerInput, clock.now, 1, LocalUse::Nothing, false, clock);
+    for (outcome, suppressed) in [
+        (LocalUse::Nothing, false),
+        (LocalUse::Interact, true),
+        (LocalUse::Nothing, true),
+    ] {
+        runtime.record(SimulationTick, clock.now, 2, outcome, false, clock);
+        assert_eq!(runtime.suppresses_held_pose(), suppressed);
+        assert!(!runtime.press_consumed());
+    }
+    runtime.clear();
+    assert!(runtime.suppresses_held_pose());
+    runtime.forget_press_resolution();
+    assert!(!runtime.suppresses_held_pose());
+    runtime.record(
+        SimulationTick,
+        clock.now,
+        3,
+        LocalUse::Interact,
+        true,
+        clock,
+    );
+    runtime.synchronize((SessionGeneration::new(2), authority));
+    assert!(!runtime.suppresses_held_pose());
 }
 
 #[test]
@@ -962,46 +1029,37 @@ fn adventure_held_repeats_keep_the_noncreative_floor() {
     );
 }
 
-/// A use on a player without interact text must leave the press to item use.
+/// Only an actor that offers nothing and allows it leaves the press to item use, and only a
+/// successful interaction starts the repeat delay.
 #[test]
-fn actor_use_on_a_player_falls_through_unless_the_server_offers_an_interaction() {
-    let player = protocol::ActorKind::Player {
-        uuid: [0; 16],
-        username: "target".into(),
-    };
-    let villager = protocol::ActorKind::Entity {
-        identifier: "minecraft:villager_v2".into(),
-    };
-    assert_eq!(
-        LocalUse::for_actor(&player, false, Default::default()),
-        LocalUse::Nothing
-    );
-    assert_eq!(
-        LocalUse::for_actor(&player, true, Default::default()),
-        LocalUse::Interact
-    );
-    assert_eq!(
-        LocalUse::for_actor(&villager, false, Default::default()),
-        LocalUse::Interact
-    );
-    let mut runtime = BlockUseRuntime::default();
-    let clock = RepeatClock::for_game_mode(
-        Duration::from_millis(1_000),
-        false,
-        0.0,
-        Some(PlayerGameMode::Survival),
-    );
-    let outcome = LocalUse::for_actor(&player, false, Default::default());
-    runtime.record(
-        ItemUseTrigger::PlayerInput,
-        Duration::from_millis(1_000),
-        1,
-        outcome,
-        outcome == LocalUse::Interact,
-        clock,
-    );
-    assert!(!runtime.press_consumed());
-    assert!(!runtime.press_pending());
+fn an_actor_use_hands_the_press_on_only_when_the_held_item_may_be_used() {
+    use client_world::ActorUseOutcome::{Blocked, Interacts, UsesItem};
+    for (outcome, local_use, consumed) in [
+        (Interacts, LocalUse::Interact, true),
+        (UsesItem, LocalUse::Nothing, false),
+        (Blocked, LocalUse::Nothing, true),
+    ] {
+        assert_eq!(LocalUse::for_actor(outcome), local_use, "{outcome:?}");
+        let mut runtime = BlockUseRuntime::default();
+        let clock = clock(1_000, 0.0);
+        assert!(runtime.admit(
+            ItemUseTrigger::PlayerInput,
+            Duration::from_millis(1_000),
+            1,
+            LocalUse::for_actor(outcome),
+            outcome.takes_press(),
+            clock,
+            true
+        ));
+        assert_eq!(runtime.press_consumed(), consumed, "{outcome:?}");
+        assert_eq!(runtime.suppresses_held_pose(), consumed, "{outcome:?}");
+        assert!(!runtime.press_pending());
+        assert_eq!(
+            runtime.interacted_at(1),
+            outcome == Interacts,
+            "{outcome:?}"
+        );
+    }
 }
 
 #[test]
@@ -1010,34 +1068,6 @@ fn placement_obstruction_rounds_world_faces_before_comparing() {
     let local_shape = ([0.6, 0.0, 0.0], [1.0, 1.0, 1.0]);
     assert!(!super::overlaps([8_388_608, 0, 0], local_shape, actor));
     assert!(super::overlaps([8_388_608, 0, 0], super::FULL_CELL, actor));
-}
-
-#[test]
-fn an_actor_without_an_offering_leaves_the_press_for_default_item_use() {
-    let target = protocol::ActorKind::Entity {
-        identifier: "fixture:target".into(),
-    };
-    let outcome = LocalUse::for_actor(
-        &target,
-        false,
-        assets::entity::offered_use::OfferedUse::Absent,
-    );
-    let mut runtime = BlockUseRuntime::default();
-    let clock = clock(1_000, 0.0);
-    assert!(runtime.admit(
-        ItemUseTrigger::PlayerInput,
-        Duration::from_millis(1_000),
-        1,
-        outcome,
-        outcome == LocalUse::Interact,
-        clock,
-        true
-    ));
-    assert!(
-        !runtime.press_consumed(),
-        "the same press must be available to held-item use"
-    );
-    assert!(!runtime.press_pending());
 }
 
 #[test]

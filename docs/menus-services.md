@@ -22,7 +22,7 @@ also send `Session-Id` and, for messaging, `Accept-Language`.
 | Friend worlds | `sessiondirectory.xboxlive.com` activity handles | XSTS(`http://xboxlive.com`) | `friends_list.v1` |
 | Profile | `peoplehub.xboxlive.com` (gamertag, gamerpic, gamerscore, presence), social friends/followers | XSTS(xboxlive) | `profile.v1` |
 | Persona head | `GET {persona}/api/v1.0/profile/xuid/<xuid>/image/head` (image bytes) | MCToken | `home.v1` `persona_head` |
-| Server rows | NetherNet `GET /v1/join` status and RakNet unconnected ping at once, first answer wins (players, max, round trip) | none | `ping.v1` |
+| Server rows | NetherNet `GET /v1/join` status (players, max, round trip) | none | `ping.v1` |
 
 Cinnabar maps `PlayButton` to start-button art and `InboxMessage` to the available
 News, Realms, Invites and Feedback categories. Other message surfaces remain unused.
@@ -52,5 +52,12 @@ piece JSON not decoded), gathering venue/eligibility and player-safety polling.
   settings, inbox, friends drawer, disconnected, death and inventory. There is no OreUI home
   carousel in 26.30; the start screen is JSON-UI. Cinnabar draws the profile route natively.
 
-Artwork is fetched by the core over HTTPS into a bounded per-run cache and drawn from local
-files at up to 512 px on the full-resolution art pages.
+The launcher downloads remote artwork over HTTPS into a bounded disk cache. The menu
+loads and decodes the cached files off the frame loop.
+
+For saved servers, Cinnabar reads an optional [`Avatar` response header](server-avatars.md)
+from the NetherNet status request. Each saved address keeps its first accepted URL for
+the run. Failed downloads retry after the artwork cache's cooldown. Later pings update
+status independently, even when a server goes offline.
+Saved avatars use the featured thumbnail layout and fill only the artwork slots left after
+portraits, featured thumbnails and server details.

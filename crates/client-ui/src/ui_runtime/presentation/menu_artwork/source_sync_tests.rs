@@ -224,6 +224,26 @@ fn pack_reloads_and_session_ends_release_slot_memory() {
     assert!(slots.iter().all(|page| page.dimensions() == [1; 2]));
 }
 
+/// A wait with no request in flight must not listen for a result that will never come.
+#[test]
+fn waiting_for_installed_artwork_leaves_the_results_alone() {
+    let mut runtime = presentation();
+    let loader = &mut runtime.menu.menu_artwork_loader;
+    assert!(loader.settled());
+    let (done, results) = crossbeam_channel::unbounded();
+    loader.results = results;
+    done.send(Packed {
+        id: loader.requested + 1,
+        complete: true,
+        pages: Vec::new(),
+        refs: HashMap::new(),
+    })
+    .unwrap();
+    drop(done);
+    loader.wait();
+    assert_eq!(loader.results.len(), 1);
+}
+
 #[test]
 fn unchanged_gallery_polls_and_installs_worker_results_and_resets_its_request() {
     use launcher::menu::{MenuScreen, MenuView};
@@ -232,6 +252,7 @@ fn unchanged_gallery_polls_and_installs_worker_results_and_resets_its_request() 
     view.screen = MenuScreen::DressingRoom;
     runtime.sync_menu_artwork_view(&view);
     runtime.finish_menu_artwork();
+    assert!(!runtime.sync_menu_artwork_view(&view));
     assert!(runtime.menu.menu_artwork_loader.gallery.is_some());
     let requested = runtime.menu.menu_artwork_loader.requested;
     let (done, results) = crossbeam_channel::unbounded();
@@ -258,7 +279,7 @@ fn unchanged_gallery_polls_and_installs_worker_results_and_resets_its_request() 
         )]),
     })
     .unwrap();
-    runtime.sync_menu_artwork_view(&view);
+    assert!(runtime.sync_menu_artwork_view(&view));
     assert_eq!(runtime.menu.menu_artwork_loader.requested, requested);
     let icon = runtime.menu_artwork_icon("completed-gallery").unwrap();
     assert_eq!(

@@ -47,6 +47,8 @@ pub(super) struct ActorDraw {
     pub(super) distance: f32,
     pub(super) texture: TextureKey,
     pub(super) values: DrawValues,
+    /// Its material drops it where an earlier layer has the same depth.
+    pub(super) strict_depth: bool,
 }
 
 /// Measures world geometry along the view and hand geometry in its existing view space.
@@ -110,13 +112,8 @@ impl Growable {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Dispatch {
     /// Rig jobs `first..first + count` of the actors (`hand == false`) or the hand.
-    Rig {
-        hand: bool,
-        first: u32,
-        count: u32,
-        max_vertices: u32,
-    },
-    /// Block-entity list `list` (0 solid, 1 overlay, 2 additive) into `first_output`.
+    Rig { hand: bool, first: u32, count: u32 },
+    /// Index into `BlockEntitySource::layers`, writing at `first_output`.
     BlockEntities {
         list: usize,
         first_output: u64,
@@ -132,6 +129,7 @@ pub(super) struct PageBuffers {
     pub output: Growable,
     pub jobs: Growable,
     pub params: Growable,
+    pub bindings: crate::shaderpack::buffer_groups::BufferGroups,
 }
 
 /// A view's actor geometry: skinned vertices, draws and their bindings.
@@ -140,6 +138,7 @@ pub(crate) struct ViewActors {
     pub(super) draws: Vec<ActorDraw>,
     /// Each draw's slot within its kind, parallel to `draws`.
     pub(super) slot_of: Vec<u32>,
+    pub(super) slot_scratch: super::frame::SlotScratch,
     pub(super) jobs: Vec<SkinJob>,
     pub(super) dispatches: Vec<Dispatch>,
     pub(super) slots: HashMap<DrawKind, Vec<Slot>>,
@@ -185,6 +184,7 @@ impl NeutralTextures {
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             });
             queue.write_texture(
@@ -237,6 +237,9 @@ impl ViewActors {
 
     /// Drops this frame's work, keeping allocations.
     pub(super) fn begin(&mut self) {
+        for page in &mut self.pages {
+            page.bindings.finish();
+        }
         self.replaces_actors = false;
         self.replaces_hand = false;
         self.replaces_blocks = false;
@@ -328,6 +331,7 @@ impl ViewActors {
         texture: TextureKey,
         values: DrawValues,
         distance: f32,
+        strict_depth: bool,
     ) {
         self.draws.push(ActorDraw {
             kind,
@@ -335,6 +339,7 @@ impl ViewActors {
             texture,
             values,
             distance,
+            strict_depth,
         });
     }
 
@@ -365,7 +370,6 @@ impl ViewActors {
         output: &mut u64,
     ) {
         let first_job = self.jobs.len() as u32;
-        let mut max_vertices = 0;
         let glint_keys = [false, true].map(|item| {
             source.glint(item).map(|texture| {
                 self.view(LayerTexture {
@@ -418,7 +422,6 @@ impl ViewActors {
                 block_id: -1,
             };
             *output += u64::from(job.output_vertices());
-            max_vertices = max_vertices.max(vertex_count);
             self.jobs.push(job);
             let entity_id = instance
                 .runtime_id
@@ -445,9 +448,18 @@ impl ViewActors {
                 sources.view_forward,
                 hand,
             );
+            let strict_depth = instance.raster.depth.compare
+                == Some(render_api::render_state::CompareFunction::Less);
             let vertices = first..*output;
             if let Some(kind) = camera {
-                self.push(kind, vertices.clone(), texture, values, distance);
+                self.push(
+                    kind,
+                    vertices.clone(),
+                    texture,
+                    values,
+                    distance,
+                    strict_depth,
+                );
                 let item = data.glint[5] > 0.0 || instance.held.is_some();
                 let glint_kind = if hand {
                     DrawKind::HandGlint
@@ -488,6 +500,7 @@ impl ViewActors {
                             ..values
                         },
                         distance,
+                        false,
                     );
                 }
             }
@@ -498,6 +511,7 @@ impl ViewActors {
                     texture,
                     values,
                     distance,
+                    strict_depth,
                 );
             }
         });
@@ -507,7 +521,6 @@ impl ViewActors {
                 hand,
                 first: first_job,
                 count,
-                max_vertices,
             });
         }
     }
@@ -524,15 +537,11 @@ impl ViewActors {
             layer: 0,
             compose: LayerCompose::Plain,
         });
-        let lists = [
-            (source.solid, DrawKind::Block, true),
-            (source.overlay, DrawKind::BlockTranslucent, false),
-        ];
-        for (list_index, (list, kind, casts)) in lists.into_iter().enumerate() {
+        for (list_index, (kind, list)) in source.layers().into_iter().enumerate() {
             let Some(list) = list.filter(|list| list.count >= 3) else {
                 continue;
             };
-            let shadow = casts && drawn(DrawKind::ShadowBlock);
+            let shadow = kind == DrawKind::Block && drawn(DrawKind::ShadowBlock);
             if !drawn(kind) && !shadow {
                 continue;
             }
@@ -546,7 +555,14 @@ impl ViewActors {
             });
             let vertices = first..*output;
             if drawn(kind) {
-                self.push(kind, vertices.clone(), texture, DrawValues::NONE, 0.0);
+                self.push(
+                    kind,
+                    vertices.clone(),
+                    texture,
+                    DrawValues::NONE,
+                    0.0,
+                    false,
+                );
             }
             if shadow {
                 self.push(
@@ -555,6 +571,7 @@ impl ViewActors {
                     texture,
                     DrawValues::NONE,
                     0.0,
+                    false,
                 );
             }
         }

@@ -11,7 +11,7 @@ use ui::{
 use super::{
     ServerFormStore, anvil, boss, command_block, credits, data_driven, emotes,
     gameplay_hud::GameplayHudState, grindstone, item_activation, item_facts, mob_effects,
-    player_roster, presentation, screen_state, sign_editor, use_on_identity_evidence,
+    player_roster, presentation, screen_state, sign_editor,
 };
 
 const MAX_PENDING_CHAT_SENDS: usize = 32;
@@ -30,7 +30,6 @@ pub struct SessionUi {
     pub(super) last_fifo_sequence: Option<u64>,
     pub(super) last_block_crack_sequence: Option<u64>,
     pub(super) last_local_millis: Option<u64>,
-    pub(super) last_server_tick: Option<u64>,
     /// Presentation tick and real millis anchor, independent of packet ordering.
     pub(super) presentation_tick_anchor: Option<(u64, u64)>,
     pub(super) chat_focused: bool,
@@ -66,7 +65,6 @@ pub struct SessionUi {
     pub(super) item_activation: Option<item_activation::ItemActivation>,
     pub(super) pending_totem_snapshots: VecDeque<(u64, Option<u32>)>,
     pub(super) activation_clock: item_activation::ActivationClock,
-    pub(super) use_on_identity_evidence: use_on_identity_evidence::UseOnIdentityEvidence,
     pub(super) forms: ServerFormStore,
     pub(super) data_driven: data_driven::DataDrivenUi,
     pub(super) credits: credits::CreditsState,
@@ -99,12 +97,13 @@ pub struct SessionUi {
     pub(super) server_ui: Option<Arc<presentation::ServerUiPack>>,
     pub(super) session_glyphs: Option<Arc<presentation::SessionGlyphSheets>>,
     pub(super) entry_awaits_glyphs: bool, // `session_glyphs` came from the join
-    /// Authoritative display names of real player/entity score owners,
-    /// refreshed from the world stream before committed events apply.
+    /// The scoreboard revision and real owners, including actors not yet present.
+    pub(super) score_owner_ids: (u64, std::collections::BTreeSet<i64>),
     pub(super) score_owner_names: std::collections::BTreeMap<i64, Arc<str>>,
     /// Sorted usernames on the authoritative player list, the retained
     /// answer for the `@a` selector.
     pub(super) known_player_names: Vec<Arc<str>>,
+    pub(super) roster_marker: Option<super::raw_text_resolution::RosterMarker>,
     pub(super) player_list_held: bool,
     pub(super) touch_player_list: bool,
     pub(super) hurt_pending: bool, // a health drop the scene stack has not yet answered
@@ -122,10 +121,11 @@ impl SessionUi {
             last_fifo_sequence: None,
             last_block_crack_sequence: None,
             last_local_millis: None,
-            last_server_tick: None,
             presentation_tick_anchor: None,
             chat_focused: false,
             inventory_open: false,
+            roster_marker: None,
+            score_owner_ids: Default::default(),
             score_owner_names: std::collections::BTreeMap::new(),
             known_player_names: Vec::new(),
             player_list_held: false,
@@ -167,8 +167,6 @@ impl SessionUi {
             item_activation: None,
             pending_totem_snapshots: VecDeque::new(),
             activation_clock: item_activation::ActivationClock::default(),
-            use_on_identity_evidence:
-                use_on_identity_evidence::UseOnIdentityEvidence::from_environment(session_id),
             forms: ServerFormStore::default(),
             data_driven: data_driven::DataDrivenUi::default(),
             credits: credits::CreditsState::default(),
@@ -207,7 +205,6 @@ impl SessionUi {
         next.forms = self.forms.next_session();
         next.data_driven = self.data_driven.next_session();
         next.emotes = self.emotes.next_session();
-        next.use_on_identity_evidence = self.use_on_identity_evidence.next_session(session_id);
         #[cfg(not(target_arch = "wasm32"))]
         {
             next.experiences = self.experiences.next_session();

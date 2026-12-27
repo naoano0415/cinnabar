@@ -8,6 +8,9 @@ use super::{
     LenientSkipCounts, PistonPush, ProvenancedCollider, SurfaceResponse, Vec3, WorldQueryError,
 };
 
+/// The nearest camera hit and the cells skipped along one segment.
+pub type CameraSegmentEntry = Result<(Option<f64>, LenientSkipCounts), WorldQueryError>;
+
 pub trait CollisionWorld {
     /// Requires terrain at the movement origin before prediction or anchor recovery.
     /// Worlds without streamed terrain need no availability check.
@@ -160,6 +163,11 @@ pub trait CollisionWorld {
         Ok((entry, skipped))
     }
 
+    /// Clips a boom's eight parallel corner rays independently, in the supplied order.
+    fn camera_segment_entries(&self, origins: [Vec3; 8], delta: Vec3) -> [CameraSegmentEntry; 8] {
+        origins.map(|origin| self.camera_segment_entry(origin, delta))
+    }
+
     /// Per-collider provenance companion to [`Self::collision_boxes`].
     ///
     /// The default derives every entry from [`Self::collision_boxes`] with
@@ -224,6 +232,22 @@ pub trait CollisionWorld {
             visitor(facts);
         }
         Ok(())
+    }
+
+    /// Reads all layers and folds their authority into this query's previous reads.
+    fn sample_layers(
+        &self,
+        block: [i32; 3],
+        identity: &mut Option<super::WorldCollisionIdentity>,
+    ) -> Result<super::PhysicsLayers, WorldQueryError> {
+        let sample = self.block_physics(block)?;
+        super::WorldCollisionIdentity::accumulate(identity, sample.identity)?;
+        Ok(super::PhysicsLayers::Owned(sample.layers))
+    }
+
+    /// False only if no primary block in this vertical span could provide the response.
+    fn may_have_surface(&self, _bottom: [i32; 3], _top: i32, _surface: SurfaceResponse) -> bool {
+        true
     }
 
     fn block_physics(&self, block: [i32; 3]) -> Result<BlockPhysicsSample, WorldQueryError> {

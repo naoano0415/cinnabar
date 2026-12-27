@@ -1,18 +1,22 @@
 //! Bounded skin-pack parsing without extracting archive paths onto disk.
 
 use crate::dressing_room::SkinModel;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     io::{Cursor, Read},
     sync::Arc,
 };
 use zip::ZipArchive;
 
+mod animation;
 pub mod picked;
 
-/// Imported items retained by one skin library.
-pub const MAX_IMPORTED_SKINS: usize = 256;
+/// Combined decoded base skins and animated texture strips in one library.
+pub const MAX_IMPORTED_PIXEL_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_IMPORTED_SKINS: usize =
+    MAX_IMPORTED_PIXEL_BYTES / (render_api::MAX_CLASSIC_SKIN_SIDE.pow(2) * 4);
 /// Geometry without an explicit minimum engine version uses Bedrock's default.
 use render_api::DEFAULT_SKIN_GEOMETRY_ENGINE_VERSION;
 
@@ -21,6 +25,8 @@ use render_api::DEFAULT_SKIN_GEOMETRY_ENGINE_VERSION;
 pub struct SkinPackEntry {
     pub name: String,
     pub png: Vec<u8>,
+    /// A single animated skin and its dependencies, independent of the original archive.
+    pub animated_pack: Option<Vec<u8>>,
     pub model: SkinModel,
     pub geometry: Option<Arc<render_api::SkinGeometrySource>>,
     pub engine_version: Arc<str>,
@@ -30,8 +36,10 @@ pub struct SkinPackEntry {
 pub enum SkinImportError {
     #[error("The skin pack is malformed or has unsafe or duplicate paths.")]
     Archive,
-    #[error("The skin pack exceeds the import size or item limit.")]
+    #[error("The skin pack exceeds the import size or file limit.")]
     TooLarge,
+    #[error("The skin pack lists {0} skins, but a library holds at most {max}.", max = MAX_IMPORTED_SKINS)]
+    TooManySkins(usize),
     #[error("The skin pack is missing a required file.")]
     MissingFile,
     #[error("The skin pack metadata could not be read.")]
@@ -40,7 +48,9 @@ pub enum SkinImportError {
     Geometry,
     #[error("The skin pack does not contain the named model.")]
     MissingGeometry,
-    #[error("Only free static skin-pack entries can be imported.")]
+    #[error("The skin animation has invalid metadata or texture frames.")]
+    Animation,
+    #[error("Only free skin-pack entries can be imported.")]
     Unsupported,
 }
 
@@ -48,15 +58,17 @@ pub enum SkinImportError {
 struct Catalog {
     skins: Vec<Entry>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Entry {
     localization_name: String,
     texture: String,
-    geometry: String,
+    geometry: Value,
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
-    animations: serde_json::Value,
+    animations: Value,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
 }
 
 /// Reads every declared free skin, rejecting the entire import before any files are persisted.
@@ -67,11 +79,13 @@ pub fn parse_skin_pack(bytes: &[u8]) -> Result<Vec<SkinPackEntry>, SkinImportErr
 /// A validated archive whose entries can be decoded separately between browser frames.
 pub struct SkinPackReader<T: AsRef<[u8]>> {
     zip: ZipArchive<Cursor<T>>,
+    paths: HashMap<String, usize>,
     entries: std::vec::IntoIter<Entry>,
     root: String,
     data: Option<Vec<u8>>,
     engine_version: Arc<str>,
     retained: usize,
+    manifest: Vec<u8>,
 }
 
 impl<T: AsRef<[u8]>> SkinPackReader<T> {
@@ -84,9 +98,8 @@ impl<T: AsRef<[u8]>> SkinPackReader<T> {
         if zip.len() > resource_pack::MAX_ENTRIES_PER_PACK {
             return Err(SkinImportError::TooLarge);
         }
-        let mut paths = HashSet::new();
+        let mut paths = HashMap::new();
         let mut total = 0u64;
-        let mut catalogs = Vec::new();
         for index in 0..zip.len() {
             let file = zip
                 .by_index_raw(index)
@@ -96,7 +109,7 @@ impl<T: AsRef<[u8]>> SkinPackReader<T> {
                 continue;
             }
             if !safe_path(name)
-                || !paths.insert(name.to_ascii_lowercase())
+                || paths.insert(name.to_ascii_lowercase(), index).is_some()
                 || file.encrypted()
                 || file.is_symlink()
             {
@@ -110,19 +123,21 @@ impl<T: AsRef<[u8]>> SkinPackReader<T> {
             {
                 return Err(SkinImportError::TooLarge);
             }
-            if name == "skins.json" || name.ends_with("/skins.json") {
-                catalogs.push(name.to_owned());
-            }
         }
-        if catalogs.len() != 1 {
+        let mut catalogs = paths
+            .keys()
+            .filter(|path| path.as_str() == "skins.json" || path.ends_with("/skins.json"));
+        let catalog_path = catalogs.next().ok_or(SkinImportError::Metadata)?;
+        if catalogs.next().is_some() {
             return Err(SkinImportError::Metadata);
         }
-        let catalog_path = &catalogs[0];
         let root = catalog_path
             .strip_suffix("skins.json")
-            .ok_or(SkinImportError::Metadata)?;
+            .ok_or(SkinImportError::Metadata)?
+            .to_owned();
         let manifest = read(
             &mut zip,
+            &paths,
             &format!("{root}manifest.json"),
             resource_pack::MAX_MANIFEST_BYTES,
         )?;
@@ -140,20 +155,30 @@ impl<T: AsRef<[u8]>> SkinPackReader<T> {
             return Err(SkinImportError::Unsupported);
         }
         let engine_version = engine_version(&manifest)?;
+        let mut saved = serde_json::json!({"modules":[{"type":"skin_pack"}]});
+        if let Some(version) = manifest.pointer("/header/min_engine_version") {
+            saved["header"]["min_engine_version"] = version.clone();
+        }
         let catalog = read(
             &mut zip,
+            &paths,
             catalog_path,
             render_api::MAX_SKIN_GEOMETRY_SOURCE_BYTES,
         )?;
         let catalog: Catalog =
             serde_json::from_slice(&catalog).map_err(|_| SkinImportError::Metadata)?;
-        if catalog.skins.is_empty() || catalog.skins.len() > MAX_IMPORTED_SKINS {
-            return Err(SkinImportError::TooLarge);
+        if catalog.skins.is_empty() {
+            return Err(SkinImportError::Metadata);
         }
-        let data = if paths.contains(&format!("{root}geometry.json").to_ascii_lowercase()) {
+        if catalog.skins.len() > MAX_IMPORTED_SKINS {
+            return Err(SkinImportError::TooManySkins(catalog.skins.len()));
+        }
+        let geometry_path = format!("{root}geometry.json");
+        let data = if paths.contains_key(&geometry_path) {
             Some(read(
                 &mut zip,
-                &format!("{root}geometry.json"),
+                &paths,
+                &geometry_path,
                 render_api::MAX_SKIN_GEOMETRY_SOURCE_BYTES,
             )?)
         } else {
@@ -162,18 +187,20 @@ impl<T: AsRef<[u8]>> SkinPackReader<T> {
 
         Ok(Self {
             zip,
+            paths,
             entries: catalog.skins.into_iter(),
-            root: root.to_owned(),
+            root,
             data,
             engine_version,
             retained: 0,
+            manifest: saved.to_string().into_bytes(),
         })
     }
 
     /// Validates one declared skin and bounds the aggregate retained input bytes.
     fn read_entry(&mut self, entry: Entry) -> Result<SkinPackEntry, SkinImportError> {
         let root = &self.root;
-        if entry.kind != "free" || !entry.animations.is_null() {
+        if entry.kind != "free" {
             return Err(SkinImportError::Unsupported);
         }
         if !safe_path(&entry.texture) || !entry.texture.to_ascii_lowercase().ends_with(".png") {
@@ -185,13 +212,19 @@ impl<T: AsRef<[u8]>> SkinPackReader<T> {
         {
             return Err(SkinImportError::Metadata);
         }
-        let model = match entry.geometry.as_str() {
+        let name = entry
+            .geometry
+            .get("default")
+            .unwrap_or(&entry.geometry)
+            .as_str()
+            .ok_or(SkinImportError::Geometry)?;
+        let model = match name {
             name if name == SkinModel::Classic.geometry() => SkinModel::Classic,
             name if name == SkinModel::Slim.geometry() => SkinModel::Slim,
             _ => SkinModel::Custom,
         };
         let geometry = match &self.data {
-            Some(data) => match parse_skin_geometry(data, Some(&entry.geometry)) {
+            Some(data) => match parse_skin_geometry(data, Some(name)) {
                 Ok(geometry) => Some(geometry),
                 Err(SkinImportError::MissingGeometry) if model != SkinModel::Custom => None,
                 Err(error) => return Err(error),
@@ -206,18 +239,38 @@ impl<T: AsRef<[u8]>> SkinPackReader<T> {
         };
         let png = read(
             &mut self.zip,
+            &self.paths,
             &format!("{root}{}", entry.texture),
             resource_pack::MAX_PACK_TEXTURE_BYTES as usize,
         )?;
+        let (geometry, animated_pack) = animation::prepare(
+            &entry,
+            geometry,
+            self.data.as_deref(),
+            &self.manifest,
+            &png,
+            |path| {
+                read(
+                    &mut self.zip,
+                    &self.paths,
+                    &format!("{root}{path}"),
+                    resource_pack::MAX_PACK_TEXTURE_BYTES as usize,
+                )
+            },
+        )?;
+        // The archive already contains the PNG and geometry. Bound decoded strips too.
+        let decoded = png.len() + geometry.as_ref().map_or(0, |source| source.byte_len());
+        let encoded = animated_pack.as_ref().map_or(0, Vec::len);
         self.retained = self
             .retained
-            .checked_add(png.len() + geometry.as_ref().map_or(0, |source| source.byte_len()))
+            .checked_add(decoded.max(encoded))
             .ok_or(SkinImportError::TooLarge)?;
         if self.retained > resource_pack::MAX_ARCHIVE_BYTES {
             return Err(SkinImportError::TooLarge);
         }
         Ok(SkinPackEntry {
             name: entry.localization_name,
+            animated_pack,
             png,
             model,
             geometry,
@@ -320,15 +373,17 @@ fn safe_path(name: &str) -> bool {
         && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
-/// Bounded decompression also detects truncated content and CRC errors.
+/// Uses the same case-insensitive index that rejected duplicates before decompression.
 fn read<T: AsRef<[u8]>>(
     zip: &mut ZipArchive<Cursor<T>>,
+    paths: &HashMap<String, usize>,
     path: &str,
     limit: usize,
 ) -> Result<Vec<u8>, SkinImportError> {
-    let file = zip
-        .by_name(path)
-        .map_err(|_| SkinImportError::MissingFile)?;
+    let index = paths
+        .get(&path.to_ascii_lowercase())
+        .ok_or(SkinImportError::MissingFile)?;
+    let file = zip.by_index(*index).map_err(|_| SkinImportError::Archive)?;
     if file.size() > limit as u64 {
         return Err(SkinImportError::TooLarge);
     }

@@ -1,7 +1,10 @@
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
-use crate::{test_support::Dir, tests::installed_layout};
+use crate::{
+    test_support::{Dir, write_vanilla_manifest},
+    tests::installed_layout,
+};
 
 /// A kit whose compiler reports `world` stale until the stamp names `generation`; a build runs
 /// `build`, a shell fragment with `$out` set.
@@ -108,8 +111,13 @@ fn setup_resumes_an_interrupted_background_build() {
     let data = Dir::new("next-resume");
     let layout = layout(&data);
     write_set(&layout.prepared_assets_dir(), "v1");
-    fs::create_dir_all(layout.vanilla_pack_dir().join("textures")).unwrap();
-    write_kit(&layout.prep_kit(), "v2", &completing("v2"));
+    let kit = layout.prep_kit();
+    let stamp = "a".repeat(64);
+    write_vanilla_manifest(&kit, "https://example.invalid/pack.zip", &stamp, "pack.zip");
+    let pack = layout.vanilla_pack_dir();
+    fs::create_dir_all(pack.join("textures")).unwrap();
+    fs::write(pack.join(download::PACK_STAMP), stamp).unwrap();
+    write_kit(&kit, "v2", &completing("v2"));
     // The background run finished one carrier before the client restarted.
     let building = next_dir(&layout).join(BUILDING);
     fs::create_dir_all(&building).unwrap();
@@ -148,5 +156,44 @@ fn cancelling_a_background_build_leaves_nothing_to_promote() {
     assert_eq!(
         read(&layout.prepared_assets_dir().join(carriers::WORLD.output)),
         "v1"
+    );
+}
+
+#[test]
+fn java_font_fallback_builds_offline_but_preserves_the_first_consent_prompt() {
+    let data = Dir::new("next-java-font");
+    let layout = layout(&data);
+    let kit = layout.prep_kit();
+    let compiler = carriers::kit_compiler(&kit);
+    fs::create_dir_all(compiler.parent().unwrap()).unwrap();
+    let mut script = String::from(
+        r#"#!/bin/sh
+set -eu
+case " $* " in
+    *" --accept-eula "*) exit 1;;
+    *" --check "*) echo '{"stale":["font"],"needs_pack":false,"needs_java_font":true}'; exit 0;;
+esac
+while [ "$1" != --out ]; do shift; done
+out="$2"
+"#,
+    );
+    script.push_str(&completing("fallback"));
+    fs::write(&compiler, script).unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+    build(&layout, &kit, &AtomicBool::new(false)).unwrap();
+    let next = next_dir(&layout);
+    assert!(carriers::required_present(&next.join(READY)));
+
+    fs::write(
+        &compiler,
+        "#!/bin/sh\necho '{\"stale\":[],\"needs_pack\":false,\"needs_java_font\":true}'\n",
+    )
+    .unwrap();
+    assert!(!promote(&layout));
+    crate::record_consent(&layout).unwrap();
+    assert!(promote(&layout));
+    assert_eq!(
+        read(&layout.prepared_assets_dir().join(STAMP_FILE)),
+        "fallback"
     );
 }

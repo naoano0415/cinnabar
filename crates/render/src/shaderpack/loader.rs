@@ -27,6 +27,7 @@ use super::plan::{
     BufferPlan, FramePlan, MAX_COLOR_BUFFERS, PassStep, PlannedProgram, color_buffer_of,
     exchange_swap_back, plan_buffers, plan_frame, skip_cleared_swap_back,
 };
+use super::plugin::JAVA_DIMENSIONS;
 use super::resources::bindings::resolve_bindings;
 use super::resources::vanilla::VanillaTextures;
 use super::resources::{
@@ -47,7 +48,7 @@ use std::sync::Arc;
 use wgpu::{TextureFormat, TextureUsages};
 
 /// Bumped when translated output or the cache layout changes, invalidating cached data.
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 /// The GPU pipeline of one program.
 pub(crate) enum ProgramPipeline {
@@ -140,8 +141,8 @@ pub(crate) struct PackGpu {
     pub depth_format: TextureFormat,
     /// `depthtex0..2` some program samples with the comparison sampler.
     pub depth_compare: [bool; 3],
-    /// `depthtex0..2` some program samples as floats; the others are never copied.
-    pub depth_sampled: [bool; 3],
+    /// Float copies required by the resolved samplers and attachment aliases.
+    pub float_depths: [bool; 3],
     pub constants: ConstantTextures,
     pub custom_images: Vec<shaderpack::CustomImage>,
     /// Texture format of each custom image.
@@ -151,7 +152,7 @@ pub(crate) struct PackGpu {
     /// Storage-buffer bindings with their byte sizes.
     pub shader_storage: Vec<(u32, u64)>,
     pub settings: PackSettings,
-    pub custom_uniforms: shaderpack::CustomUniforms,
+    pub(super) uniform_plans: super::uniforms::UniformPlans,
     /// One filtering sampler per [`SamplerClass`], in [`SamplerClass::ALL`] order.
     pub filtering: [wgpu::Sampler; SamplerClass::ALL.len()],
     pub comparison: wgpu::Sampler,
@@ -271,6 +272,12 @@ fn check_cancelled(progress: &LoadProgress) -> Result<(), String> {
     }
 }
 
+/// A finished build with the built-in dimensions, in `JavaDimension::ALL` order, it serves.
+pub(super) struct BuiltPack {
+    pub(super) gpu: PackGpu,
+    pub(super) dimensions: [bool; assets::facts::java_mapping::JavaDimension::ALL.len()],
+}
+
 /// Opens, translates and builds `path` for `dimension` (a Java dimension id) with the values
 /// saved in `options` (the pack's Iris option file, if any); `vanilla` answers the pack's
 /// `minecraft:` texture references. Saved values are normalized in memory; the option editor
@@ -280,7 +287,7 @@ fn check_cancelled(progress: &LoadProgress) -> Result<(), String> {
     clippy::too_many_arguments,
     reason = "the load's paths, GPU and cancellation inputs"
 )]
-pub(crate) fn load(
+pub(super) fn load(
     path: &Path,
     options: Option<&Path>,
     dimension: &str,
@@ -289,7 +296,7 @@ pub(crate) fn load(
     vanilla: &VanillaTextures,
     progress: &LoadProgress,
     compiler: Option<&Path>,
-) -> Result<PackGpu, String> {
+) -> Result<BuiltPack, String> {
     super::kernels::validate_device(&gpu.device.limits())?;
     check_cancelled(progress)?;
     let started = std::time::Instant::now();
@@ -312,7 +319,11 @@ pub(crate) fn load(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    build_translation(compiled, &name, cache_dir, gpu, vanilla, progress, started)
+    let dimensions = compiled
+        .matching_dimensions
+        .unwrap_or_else(|| JAVA_DIMENSIONS.map(|id| id == dimension));
+    let gpu = build_translation(compiled, &name, cache_dir, gpu, vanilla, progress, started)?;
+    Ok(BuiltPack { gpu, dimensions })
 }
 
 /// The enabled programs this host runs, in frame order, with validated destinations.
@@ -395,6 +406,7 @@ fn build_translation(
         ids,
         block_ids,
         options_warning,
+        ..
     } = compiled;
     let pack = &pack;
     if let Some(error) = options_warning {
@@ -816,6 +828,7 @@ fn build_translation(
                 program,
                 read_alt: 0,
                 writes: vec![],
+                full_write: 0,
                 mipmaps: vec![],
                 mipmapped: 0,
             })
@@ -845,12 +858,21 @@ fn build_translation(
             &custom_uniforms,
         );
         progress.record_built(all.len() + selected_draws.len(), steps);
+        let attached_reads_depth = draws.iter().any(|draw| {
+            super::targets::draws_into_geometry_depth(draw.kind)
+                && programs[draw.program]
+                    .textures
+                    .iter()
+                    .any(|source| matches!(source, TextureSource::Depth { index: 0, .. }))
+        });
+        let float_depths =
+            super::targets::float_depths(draws.is_empty(), depth_sampled, attached_reads_depth);
         let host = host_pipelines(
             &gpu.device,
             &buffer_formats,
             depth_format,
             depth_compare.contains(&true) || !draws.is_empty(),
-            super::targets::float_depths(draws.is_empty(), depth_sampled),
+            float_depths,
             &mipmap_formats,
             &shadow_depth_formats,
             (!center_depth.is_empty()).then_some(if draws.is_empty() {
@@ -893,6 +915,12 @@ fn build_translation(
         let lightmap = constants.lightmap_slot();
         let constants = constants.finish();
         let loaded = PackGpu {
+            uniform_plans: super::uniforms::UniformPlans::new(
+                name,
+                &programs,
+                &draws,
+                custom_uniforms,
+            ),
             name: name.to_string(),
             warnings: translation
                 .programs
@@ -910,14 +938,13 @@ fn build_translation(
             atomic_buffers,
             depth_format,
             depth_compare,
-            depth_sampled,
+            float_depths,
             constants,
             custom_images: translation.properties.images.clone(),
             image_formats,
             atomic_images,
             shader_storage,
             settings,
-            custom_uniforms,
             filtering,
             comparison,
             zero_uniforms,

@@ -51,10 +51,14 @@ impl Scene {
     /// frame of such scenes may repeat without being built. Other screens are built every frame.
     pub const fn repeats_from_inputs(self) -> bool {
         match self {
-            Self::Gameplay | Self::Crosshair | Self::Hud | Self::ServerForm => true,
-            Self::Bed
+            Self::Gameplay
+            | Self::Crosshair
+            | Self::Hud
+            | Self::ServerForm
             | Self::Container
             | Self::Chat
+            | Self::Menu(MenuScreen::Home | MenuScreen::Pause | MenuScreen::Settings) => true,
+            Self::Bed
             | Self::Emote
             | Self::MobEffects
             | Self::Loading
@@ -89,6 +93,28 @@ impl Scene {
             | Self::Chat
             | Self::Loading
             | Self::Menu(_) => false,
+        }
+    }
+
+    /// Whether this scene's screen plays the entrance its pack declares. Those that do not either
+    /// stay drawn under other screens, so they never enter again, or have not been compared.
+    pub const fn plays_entrance(self) -> bool {
+        match self {
+            Self::Container | Self::SignEditor | Self::CommandBlock => true,
+            Self::Gameplay
+            | Self::Crosshair
+            | Self::Hud
+            | Self::Bed
+            | Self::Chat
+            | Self::Emote
+            | Self::MobEffects
+            | Self::Loading
+            | Self::ResourcePackLoading
+            | Self::ServerForm
+            | Self::DataDriven
+            | Self::Menu(_)
+            | Self::ServerSettingsForm
+            | Self::Credits => false,
         }
     }
 
@@ -134,6 +160,8 @@ pub struct SceneHost {
     pub menu: Option<MenuScreen>,
     /// The menu opened over the session's world (pause, death) rather than the launcher's.
     pub over_world: bool,
+    /// The built-in shader comparison temporarily owns the Settings surface.
+    pub shader_comparison: bool,
     /// The world-loading cover's stage, while it is up.
     pub loading: Option<ui::LoadingStage>,
 }
@@ -144,6 +172,7 @@ impl SceneHost {
         Self {
             menu: menu.and_then(MenuScene::scene),
             over_world: menu.is_none_or(MenuScene::over_world),
+            shader_comparison: menu.is_some_and(MenuScene::shader_comparison_open),
             loading: runtime.loading_screen,
         }
     }

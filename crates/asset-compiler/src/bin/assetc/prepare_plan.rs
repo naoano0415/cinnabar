@@ -17,8 +17,10 @@ use assets::{
         self, CARRIERS, Carrier, FONT_MANIFEST, Input, Recipe, STAMP_FILE, Sources,
         VANILLA_MANIFEST,
     },
+    java_font,
     vanilla_pack::PackPaths,
 };
+use pack_font_compiler::JavaFont;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -113,11 +115,7 @@ fn font_input(sources: &Sources, manifest: &str) -> Result<String, Box<dyn Error
 pub(super) fn kit_files(sources: &Sources) -> Result<Vec<String>, Box<dyn Error>> {
     // Every run pins the pack through the vanilla manifest; the setup window reads the UI font's.
     let mut files = BTreeSet::from([VANILLA_MANIFEST.to_owned(), FONT_MANIFEST.to_owned()]);
-    let scope = Scope {
-        installed_only: true,
-        only: &[],
-    };
-    for carrier in select(&scope)? {
+    for carrier in CARRIERS {
         for input in carrier.inputs {
             match input {
                 Input::Manifest(path) | Input::File(path) => {
@@ -125,6 +123,9 @@ pub(super) fn kit_files(sources: &Sources) -> Result<Vec<String>, Box<dyn Error>
                 }
                 Input::FontFile(manifest) => {
                     files.insert(font_input(sources, manifest)?);
+                }
+                Input::JavaFont => {
+                    files.insert(java_font::MANIFEST.to_owned());
                 }
                 Input::Pack | Input::BehaviorPack => {}
             }
@@ -138,13 +139,6 @@ pub(super) fn kit_files(sources: &Sources) -> Result<Vec<String>, Box<dyn Error>
         }
     }
     Ok(files.into_iter().collect())
-}
-
-/// Which carriers a run may build.
-pub(super) struct Scope<'a> {
-    pub installed_only: bool,
-    /// Carrier names; empty means every carrier in scope.
-    pub only: &'a [String],
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -170,6 +164,9 @@ pub(super) struct Entry {
     /// An optional carrier whose build failed; retried once its fingerprint changes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
+    /// A usable outline carrier that can be upgraded when the verified cache appears.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub java_font_missing: bool,
 }
 
 /// The stamp in `dir`; empty when absent, unreadable or from another schema.
@@ -192,7 +189,9 @@ pub(super) fn write_stamp(dir: &Path, stamp: &Stamp) -> Result<(), Box<dyn Error
 }
 
 pub(super) struct Plan {
-    /// Every carrier in scope, in table order.
+    /// Absent when no selected face needs the cache, including a current overlaid Sans.
+    pub java_font: Option<Result<JavaFont, String>>,
+    /// Every carrier this run covers, in table order.
     pub selected: Vec<&'static Carrier>,
     pub stale: Vec<&'static Carrier>,
     pub fingerprints: HashMap<&'static str, String>,
@@ -201,6 +200,10 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn needs_java_font(&self) -> bool {
+        self.java_font.as_ref().is_some_and(Result::is_err)
+    }
+
     pub(super) fn needs_pack(&self) -> bool {
         self.stale
             .iter()
@@ -208,13 +211,27 @@ impl Plan {
     }
 }
 
+/// Plans the carriers `only` names; empty means every carrier.
 pub(super) fn plan(
     context: &Context,
     compiler: &str,
-    scope: &Scope,
+    only: &[String],
     stamp: &Stamp,
 ) -> Result<Plan, Box<dyn Error>> {
-    let selected = select(scope)?;
+    plan_with_cache(context, compiler, only, stamp, || {
+        Ok(java_font::Source::read(&context.sources, &context.workspace)?.cached()?)
+    })
+}
+
+/// Reads the transient cache only for a rebuild or a possible upgrade of an OFL carrier.
+pub(super) fn plan_with_cache(
+    context: &Context,
+    compiler: &str,
+    only: &[String],
+    stamp: &Stamp,
+    cache: impl Fn() -> Result<java_font::Files, Box<dyn Error>>,
+) -> Result<Plan, Box<dyn Error>> {
+    let selected = select(only)?;
     let mut fingerprints = HashMap::new();
     let (Sources::Checkout(root) | Sources::Kit(root)) = &context.sources;
     let digests = Digests {
@@ -226,17 +243,31 @@ pub(super) fn plan(
         let print = fingerprint(carrier, context, compiler, &digests, &fingerprints)?;
         fingerprints.insert(carrier.name, print);
     }
-    let stale = selected
-        .iter()
-        .copied()
-        .filter(|carrier| match stamp.carriers.get(carrier.name) {
-            Some(entry) if entry.fingerprint == fingerprints[carrier.name] => {
-                !entry.failed && !carrier.outputs(&context.out).all(|path| path.exists())
+    let mut java_font = None;
+    let mut stale = Vec::new();
+    for &carrier in &selected {
+        let entry = stamp.carriers.get(carrier.name);
+        let rebuild = entry.is_none_or(|entry| {
+            entry.fingerprint != fingerprints[carrier.name]
+                || (!entry.failed && !carrier.outputs(&context.out).all(|path| path.exists()))
+        });
+        if carrier.inputs.contains(&Input::JavaFont)
+            && (rebuild || entry.is_some_and(|entry| entry.java_font_missing))
+        {
+            let face = carrier.font_face.expect("Java input needs a font face");
+            let overlay = cache()
+                .map_err(|error| error.to_string())
+                .and_then(|files| JavaFont::parse(files, face).map_err(|error| error.to_string()));
+            if rebuild || overlay.is_ok() {
+                stale.push(carrier);
             }
-            _ => true,
-        })
-        .collect();
+            java_font = Some(overlay);
+        } else if rebuild {
+            stale.push(carrier);
+        }
+    }
     Ok(Plan {
+        java_font,
         selected,
         stale,
         fingerprints,
@@ -244,14 +275,13 @@ pub(super) fn plan(
     })
 }
 
-/// The carriers in scope plus everything they read, in table order.
-fn select(scope: &Scope) -> Result<Vec<&'static Carrier>, Box<dyn Error>> {
-    let in_scope = |carrier: &Carrier| carrier.installed || !scope.installed_only;
+/// The named carriers plus everything they read, in table order; no names selects them all.
+fn select(only: &[String]) -> Result<Vec<&'static Carrier>, Box<dyn Error>> {
     let mut wanted: Vec<&'static str> = Vec::new();
-    if scope.only.is_empty() {
-        wanted.extend(CARRIERS.iter().filter(|c| in_scope(c)).map(|c| c.name));
+    if only.is_empty() {
+        wanted.extend(CARRIERS.iter().map(|carrier| carrier.name));
     }
-    for name in scope.only {
+    for name in only {
         let carrier = carriers::by_name(name).ok_or_else(|| {
             let names: Vec<_> = CARRIERS.iter().map(|carrier| carrier.name).collect();
             format!(
@@ -269,7 +299,7 @@ fn select(scope: &Scope) -> Result<Vec<&'static Carrier>, Box<dyn Error>> {
     }
     Ok(CARRIERS
         .iter()
-        .filter(|carrier| wanted.contains(&carrier.name) && in_scope(carrier))
+        .filter(|carrier| wanted.contains(&carrier.name))
         .collect())
 }
 
@@ -305,6 +335,13 @@ fn fingerprint(
             Input::Manifest(path) | Input::File(path) => {
                 field(path.as_bytes());
                 field(digests.sha256(&context.sources.resolve(path))?.as_bytes());
+            }
+            Input::JavaFont => {
+                // The transient inputs may disappear after a successful compilation.
+                field(java_font::MANIFEST.as_bytes());
+                field(&Sha256::digest(
+                    fs::read(context.sources.resolve(java_font::MANIFEST)).unwrap_or_default(),
+                ));
             }
             Input::FontFile(manifest) => {
                 field(digests.sha256(&context.font_file(manifest)?)?.as_bytes());

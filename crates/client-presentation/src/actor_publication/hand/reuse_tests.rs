@@ -115,7 +115,7 @@ impl Frames {
                 renders_game: true,
                 hide_hand: false,
                 remote_emotes: Vec::new(),
-                remote_hats: Vec::new(),
+                remote_hats: Default::default(),
                 custom_emote: None,
             },
             |_| {},
@@ -575,6 +575,7 @@ fn a_swinging_hand_is_sampled_once_and_draws_the_same() {
                     tick,
                     delta: [0.1, 0.0, 0.05],
                     yaw: 10.0 * tick as f32,
+                    jumping: false,
                     progress,
                 }],
             };

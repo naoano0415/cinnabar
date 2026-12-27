@@ -4,7 +4,7 @@ use assets::{
     facts::{BlockFact, BlockProperty as P, ItemTraits, PlacementRule as R, SupportKind},
     registry::{BlockTraits as T, ModelFamily},
 };
-use client_world::game_mode_capabilities::GameModeCapabilities;
+use client_world::{ActorUseOutcome, game_mode_capabilities::GameModeCapabilities};
 use protocol::{BlockUseRequest, ItemUseTrigger, SwingSource, VerifiedNetworkItemStack};
 use simulation_clock::identity::{PositionAuthorityGeneration, SessionGeneration};
 use std::{collections::HashSet, time::Duration};
@@ -263,7 +263,7 @@ impl LocalUse {
         if !caps.can_build || item.block_runtime_id() == 0 || item.count() == 0 {
             return Self::Nothing;
         }
-        // `LadderBlock::mayPlace` refuses a click on a top or bottom face before any other check.
+        // Ladders require a side face even if the destination is free.
         if surroundings.held.traits.contains(T::LADDER) && face < 2 {
             return Self::Nothing;
         }
@@ -282,27 +282,17 @@ impl LocalUse {
         }
     }
 
-    /// A verified absent offering falls through after the actor transaction. Unresolved
-    /// component or native state retains the conservative interaction behavior.
-    pub const fn for_actor(
-        target: &protocol::ActorKind,
-        interact_text: bool,
-        offered: assets::entity::offered_use::OfferedUse,
-    ) -> Self {
-        if interact_text
-            || (!matches!(target, protocol::ActorKind::Player { .. })
-                && !matches!(offered, assets::entity::offered_use::OfferedUse::Absent))
-        {
-            Self::Interact
-        } else {
-            Self::Nothing
+    /// The local outcome of a use on an actor; whether the press goes on to the held item is
+    /// [`ActorUseOutcome::takes_press`].
+    pub const fn for_actor(outcome: ActorUseOutcome) -> Self {
+        match outcome {
+            ActorUseOutcome::Interacts => Self::Interact,
+            ActorUseOutcome::UsesItem | ActorUseOutcome::Blocked => Self::Nothing,
         }
     }
 
-    /// A held brush's use succeeds on any block that neither the block's own use nor a
-    /// placement took, as vanilla's `BrushItem::_useOn` does for every non-air block; a
-    /// clicked cell that is now air fails. Like other item use on a block, it needs the
-    /// build ability.
+    /// A brush can use any non-air block if the player can build and neither interaction
+    /// nor placement consumed the press.
     pub fn or_brush(
         self,
         brush: bool,
@@ -342,6 +332,8 @@ pub struct BlockUseRuntime {
     interacted_tick: Option<u64>,
     /// The latest press was consumed by a block interaction or placement.
     press_consumed: bool,
+    /// A target's claim on the pose survives a screen interrupting the hold.
+    held_pose_suppressed: bool,
     position_authority: Option<(SessionGeneration, PositionAuthorityGeneration)>,
     pub intention: BuildIntention,
     selected_item: Option<(u8, i32, i32)>,
@@ -534,9 +526,26 @@ impl BlockUseRuntime {
         self.press_consumed
     }
 
+    /// Withhold the held-item pose until the press resolves, and for the rest of
+    /// the hold if the target took the press or a repeat interacted.
+    pub const fn suppresses_held_pose(&self) -> bool {
+        self.latched_press || self.stop_repress || self.held_pose_suppressed
+    }
+
+    /// Suppresses the pose when a target takes Use, independently of packet admission.
+    pub fn suppress_held_pose_for_interaction(&mut self) {
+        self.held_pose_suppressed = true;
+    }
+
+    /// Retires the previous hold's pose suppression without changing item-use admission.
+    pub fn forget_held_pose_suppression(&mut self) {
+        self.held_pose_suppressed = false;
+    }
+
     /// A new press edge starts without the previous press's resolution.
     pub fn forget_press_resolution(&mut self) {
         self.press_consumed = false;
+        self.forget_held_pose_suppression();
     }
 
     /// Records an attempt. As in vanilla, a failed repeat keeps its schedule, so it
@@ -555,9 +564,12 @@ impl BlockUseRuntime {
         self.latched_press = false;
         if trigger == ItemUseTrigger::PlayerInput {
             self.press_consumed = takes_press || local_use != LocalUse::Nothing;
+            self.held_pose_suppressed |= self.press_consumed;
             if local_use == LocalUse::Interact {
                 self.interacted_tick = Some(tick);
             }
+        } else if local_use == LocalUse::Interact {
+            self.suppress_held_pose_for_interaction();
         }
         if local_use == LocalUse::Nothing {
             return;

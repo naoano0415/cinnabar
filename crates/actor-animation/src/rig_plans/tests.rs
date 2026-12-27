@@ -34,7 +34,18 @@ fn candidates() -> Arc<RuntimeEntityAssets> {
 
 /// Adds one real authored controller so mutable clocks can differ under identical topology.
 fn controller_catalog() -> Arc<RuntimeEntityAssets> {
-    let mut compiled = crate::test_support::compiled_fixture();
+    Arc::new(RuntimeEntityAssets::from_compiled(controller_compiled()).unwrap())
+}
+
+/// The item attachable with a one-state controller that plays its only clip.
+pub(crate) fn controller_compiled() -> CompiledEntityAssets {
+    with_controller(crate::test_support::compiled_fixture())
+}
+
+/// Adds a one-state controller that plays the fixture's only clip.
+pub(crate) fn with_controller(mut compiled: CompiledEntityAssets) -> CompiledEntityAssets {
+    // Symbols are ordered by kind, and controllers follow animations.
+    let controller = compiled.animation_clips[0].symbol + 1;
     let mut sources = compiled.sources.into_vec();
     sources.insert(
         0,
@@ -50,7 +61,7 @@ fn controller_catalog() -> Arc<RuntimeEntityAssets> {
         symbol.source_index += 1;
     }
     symbols.insert(
-        2,
+        controller as usize,
         EntityAssetSymbol {
             mount_equipment: assets::entity::mount::MountEquipment::Unresolved,
             kind: EntityAssetKind::AnimationController,
@@ -62,13 +73,14 @@ fn controller_catalog() -> Arc<RuntimeEntityAssets> {
     compiled.symbols = symbols.into();
     compiled.geometries[0].source_index += 1;
     compiled.animation_clips[0].source += 1;
-    compiled.rig_bindings[0].entity_symbol += 1;
+    let entity = &mut compiled.rig_bindings[0].entity_symbol;
+    *entity += u32::from(*entity >= controller);
     *compiled.rig_bindings[0].render_controller.as_mut().unwrap() += 1;
     for candidate in &mut compiled.render.candidates {
         candidate.source += 1;
     }
     compiled.controllers = vec![EntityAnimationController {
-        symbol: 2,
+        symbol: controller,
         first_state: 0,
         state_count: 1,
         initial_state: 0,
@@ -84,6 +96,7 @@ fn controller_catalog() -> Arc<RuntimeEntityAssets> {
     compiled.controller_animations = vec![EntityControllerAnimation {
         target: EntityControllerAnimationTarget::Clip(0),
         weight: None,
+        alias: None,
     }]
     .into();
     compiled.rig_controllers = vec![EntityRigControllerBinding {
@@ -94,7 +107,7 @@ fn controller_catalog() -> Arc<RuntimeEntityAssets> {
     }]
     .into();
     compiled.rig_geometries[0].controller_count = 1;
-    Arc::new(RuntimeEntityAssets::from_compiled(compiled).unwrap())
+    compiled
 }
 
 #[test]
@@ -120,9 +133,11 @@ fn repeated_inserts_build_once_and_keep_actor_variables_roots_and_poses_private(
         let first = store.rigs.get_mut(&lifetime).unwrap();
         first.variables.set(slot, 99.0);
         first.current[0].translation_scale[0] = 99.0;
-        crate::attachable::bind_roots(
+        crate::attachable::bind_bones(
             &mut first.bones,
             &first.bone_names,
+            0,
+            &crate::attachable::binding::BoundBones::slot_only(Default::default()),
             crate::attachment::OwnerSkeleton::body(&[], &[], &["rightitem".into()]),
         );
         store.insert(
@@ -178,7 +193,6 @@ fn selected_candidate_and_preview_restore_do_not_mutate_shared_templates() {
         actor_left: MAX_MOLANG_OPS_PER_ACTOR_TICK,
         world_left: &mut world_left,
         work_left: MAX_RUNTIME_POSE_WORK_PER_ACTOR_TICK,
-        transitions_left: MAX_CONTROLLER_TRANSITIONS_PER_TICK,
         used: 0,
         stack: OperandStack::lease(),
         static_draw: None,
@@ -193,13 +207,17 @@ fn selected_candidate_and_preview_restore_do_not_mutate_shared_templates() {
     )
     .expect("changed candidate has a checkpoint");
     assert_eq!(state.geometry_binding, 1);
+    let rest_pivots = |state: &ActorRigState| Arc::clone(&state.layer_models.rest_pivots);
+    assert!(Arc::ptr_eq(&rest_pivots(&state), &selected.rest_pivots));
     assert_eq!(
         budget.used, 2,
         "condition evaluation still runs on a cache hit"
     );
-    crate::attachable::bind_roots(
+    crate::attachable::bind_bones(
         &mut state.bones,
         &state.bone_names,
+        0,
+        &crate::attachable::binding::BoundBones::slot_only(Default::default()),
         crate::attachment::OwnerSkeleton::body(&[], &[], &["rightitem".into()]),
     );
     assert!(matches!(
@@ -209,6 +227,7 @@ fn selected_candidate_and_preview_restore_do_not_mutate_shared_templates() {
     checkpoint.restore(&mut state);
     assert_eq!(state.geometry_binding, 0);
     assert_eq!(state.current.as_slice(), original.rest.as_ref());
+    assert!(Arc::ptr_eq(&rest_pivots(&state), &original.rest_pivots));
     assert!(matches!(
         state.bones[0].attachable_root,
         AttachableRootFrame::Actor
@@ -398,4 +417,103 @@ fn restart_reuses_base_catalog_plans_with_fresh_actor_state() {
         &template,
         &restarted.layout.rig_plan(&assets, 0, 0).unwrap()
     ));
+}
+
+#[test]
+fn empty_geometry_does_not_poison_a_visible_layer_union() {
+    for empty in [0, 1] {
+        let mut compiled = crate::render_frame::tests::add_layer_geometry(
+            crate::test_support::counting_random_compiled("minecraft:test"),
+        );
+        let authored = EntityGeometryBounds {
+            center: [crate::test_support::scalar(0.0); 3],
+            half_extents: [crate::test_support::scalar(2.0); 3],
+        };
+        compiled.geometries[1 - empty].visible_bounds = Some(authored);
+        compiled.geometries[empty].visible_bounds = None;
+        for bone in &mut compiled.geometries[empty].bones {
+            bone.cubes = Box::new([]);
+            bone.poly_mesh = None;
+            bone.texture_meshes = Box::new([]);
+        }
+        let assets =
+            RuntimeEntityAssets::from_compiled(compiled.with_unresolved_admissions()).unwrap();
+        assert_eq!(
+            geometry_bounds(&assets, 0, &[(1, None)]).map(|union| union.bounds),
+            Some(authored.as_bounds())
+        );
+    }
+}
+
+/// A two-pixel cube at the authored model position.
+fn cube_at(origin: [f32; 3]) -> EntityGeometryCube {
+    let zero = crate::test_support::scalar(0.0);
+    EntityGeometryCube {
+        origin: origin.map(crate::test_support::scalar),
+        size: [crate::test_support::scalar(2.0); 3],
+        pivot: [zero; 3],
+        rotation: [zero; 3],
+        uv: EntityGeometryUv::Box([zero; 2]),
+        inflate: zero,
+        mirror: false,
+    }
+}
+
+#[test]
+fn off_axis_rest_bounds_hold_every_vertex_through_yaw_and_death_tilt() {
+    let mut compiled = crate::test_support::counting_random_compiled("minecraft:test");
+    let bone = &mut compiled.geometries[0].bones[0];
+    let cube = cube_at([32.0, 16.0, 32.0]);
+    bone.pivot = Some(cube.origin);
+    bone.cubes = Box::new([cube]);
+    let assets = RuntimeEntityAssets::from_compiled(compiled.with_unresolved_admissions()).unwrap();
+    let mesh = render_model::entity_geometry(&assets, 0, render_model::EntityRigId(0)).unwrap();
+    let (low, high) = static_geometry_bounds(&assets, 0)
+        .unwrap()
+        .at([0.0; 3], 1.0);
+    assert!(!mesh.vertices.is_empty());
+    for yaw in (0..360).step_by(45) {
+        for tilt in [0.0_f32, 45.0, 90.0] {
+            let rotation = glam::Quat::from_rotation_y((yaw as f32).to_radians())
+                * glam::Quat::from_rotation_z(tilt.to_radians());
+            for vertex in mesh.vertices.iter() {
+                let point = rotation * glam::Vec3::from_array(vertex.position);
+                assert!(
+                    (0..3).all(|axis| (low[axis]..=high[axis]).contains(&point[axis])),
+                    "{point:?} outside {low:?}..{high:?} at yaw {yaw}, tilt {tilt}"
+                );
+            }
+        }
+    }
+}
+
+/// A missing box can be measured from a rigid mesh, but cannot constrain an authored animation.
+#[test]
+fn only_rigid_layers_use_rest_mesh_bounds() {
+    let mut compiled = crate::render_frame::tests::add_layer_geometry(
+        crate::test_support::counting_random_compiled("minecraft:test"),
+    );
+    compiled.geometries[1].bones[0].cubes = Box::new([cube_at([32.0, 0.0, 0.0])]);
+    let mut base = compiled.render.layers[0];
+    base.geometry_count = 0;
+    compiled.render.layers[0].first_slot = 1;
+    compiled.render.layers = vec![base, compiled.render.layers[0]].into();
+    compiled.render.slots = vec![
+        compiled.render.slots[0],
+        EntityRenderSlot {
+            first_candidate: 1,
+            ..compiled.render.slots[0]
+        },
+    ]
+    .into();
+    compiled.render.candidates = compiled.render.candidates.repeat(2).into();
+    let animated =
+        RuntimeEntityAssets::from_compiled(compiled.clone().with_unresolved_admissions()).unwrap();
+    assert!(geometry_bounds(&animated, 0, &[(1, None)]).is_none());
+    compiled.rig_geometries[0].animation_count = 0;
+    compiled.rig_animations = Box::new([]);
+    let rigid = RuntimeEntityAssets::from_compiled(compiled.with_unresolved_admissions()).unwrap();
+    let union = geometry_bounds(&rigid, 0, &[(1, None)]).unwrap();
+    assert!(union.rest_only);
+    assert!(union.bounds.half_extents[0] >= 34.0 / 16.0);
 }

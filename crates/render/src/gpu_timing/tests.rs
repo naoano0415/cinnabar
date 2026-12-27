@@ -946,11 +946,31 @@ fn mapped_frame(
         bytes.slice(..8).copy_from_slice(&first.to_le_bytes());
         bytes.slice(8..16).copy_from_slice(&last.to_le_bytes());
     }
+    slot.buffer.unmap();
+    slot.buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, Result::unwrap);
+    device.poll(wgpu::PollType::Poll).unwrap();
     slot.passes = 1;
     slot.stages[0] = RuntimeStage::GpuFrame;
     slot.graph_coverage = coverage;
     slot.state.store(MAPPED, Ordering::Release);
     timestamps.ring.submit(index);
+}
+
+/// A lost device can destroy a readback after it maps; its frame reports no spans.
+#[test]
+fn destroyed_mapped_readbacks_count_as_failed() {
+    let (device, queue) = noop_device(wgpu::Features::TIMESTAMP_QUERY);
+    let mut timestamps = GpuTimestamps::new(&device, &queue, false).unwrap();
+    timestamps.begin(42, |_, _, _| unreachable!("first frame has no readback"));
+    mapped_frame(&mut timestamps, &device, 100, 160, true);
+    let slot = timestamps.ring.oldest_in_flight().unwrap();
+    timestamps.slots[slot].buffer.destroy();
+    let mut frames = Vec::new();
+    timestamps.begin(43, |id, frame, whole| frames.push((id, *frame, whole)));
+    assert_eq!(frames, [(42, GpuFrameTimes::default(), false)]);
+    assert_eq!(timestamps.ring.oldest_in_flight(), None);
 }
 
 #[test]

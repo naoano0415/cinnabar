@@ -27,6 +27,7 @@ fn committed_actor_names_preserve_login_chat_identity_and_credits_name() {
         main_hand: None,
         off_hand: None,
         equipment_count: 0,
+        slot_network_ids: Default::default(),
         held_network_ids: [0; 2],
         held_variants: Default::default(),
         main_hand_metadata: 0,
@@ -48,7 +49,7 @@ fn committed_actor_names_preserve_login_chat_identity_and_credits_name() {
     };
     let mut schedule = Schedule::default();
     schedule.add_systems(drain_committed_ui_before_authority);
-    for name in ["CurrentLocalPlayer", "ChangedLocalPlayer"] {
+    for (sequence, name) in [(1, "CurrentLocalPlayer"), (2, "ChangedLocalPlayer")] {
         feed.username = name.into();
         feed.uuid[0] += 1;
         app.world_mut()
@@ -66,7 +67,7 @@ fn committed_actor_names_preserve_login_chat_identity_and_credits_name() {
         );
         let mut ui = app.world_mut().resource_mut::<UiRuntimeResource>();
         ui.queue_chat_message("hello", 0).unwrap();
-        let (sequence, packet) = ui.next_chat_packet().unwrap().unwrap();
+        let (chat_sequence, packet) = ui.next_chat_packet().unwrap().unwrap();
         assert_eq!(
             protocol::encode(&packet).unwrap(),
             protocol::encode(
@@ -75,6 +76,23 @@ fn committed_actor_names_preserve_login_chat_identity_and_credits_name() {
             .unwrap(),
             "actor display names must not replace the login chat identity"
         );
-        assert!(ui.confirm_chat_send(sequence));
+        assert!(ui.confirm_chat_send(chat_sequence));
+
+        let world = app.world_mut();
+        world
+            .resource_mut::<ClientWorld>()
+            .stream_mut()
+            .unwrap()
+            .submit(
+                sequence,
+                WorldEvent::BlockCrack(protocol::BlockCrackEvent {
+                    position: [0; 3],
+                    action: protocol::BlockCrackAction::Stop,
+                }),
+            )
+            .unwrap();
+        schedule.run(world);
+        let ui = world.resource::<UiRuntimeResource>();
+        assert!(ui.known_player_names().contains(&feed.username));
     }
 }

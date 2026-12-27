@@ -175,7 +175,7 @@ fn mixed_native_font_pages_keep_source_pixels_with_bounded_gpu_residency() {
         font_bytes
             + small_page_bytes
             + dynamic_bytes
-            + render_model::MAX_UI_ART_PAGES * page_bytes(render_model::UI_ART_PAGE_SIDE)
+            + render_model::MAX_UI_ART_PAGES * page_bytes(1)
             + render_model::MAX_UI_NATIVE_SHEET_PAGES * small_page_bytes
             + render_model::UI_SERVER_IMAGE_PAGES * page_bytes(1)
     );
@@ -587,6 +587,7 @@ fn session_glyph_sheets_extend_the_font_and_reset_with_the_session() {
     presentation.set_nametag_anchors(vec![super::super::nametags::NametagAnchor {
         runtime_id: 1,
         position: glam::Vec3::new(0.0, 2.0, 0.0),
+        position_remainder: glam::Vec3::ZERO,
         lines: vec![Arc::from("\u{e005}")].into(),
         depth_tested: false,
         sneaking: false,

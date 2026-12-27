@@ -3,7 +3,7 @@ use client_world::CommittedControlEvent;
 
 use client_presentation::camera::CameraSettingsAuthority;
 use client_presentation::local_player::LocalViewPose;
-use session_world::bedrock_camera_rotation;
+use session_world::server_view_rotation;
 
 /// A local-player MovePlayer rotation offered to granted mods, in Bedrock degrees.
 pub(crate) struct MovePlayerRotation {
@@ -26,12 +26,30 @@ pub(super) fn rotation_filter() -> impl FnMut(MovePlayerRotation) -> Option<[f32
     |_| None
 }
 
+/// How far a vehicle correction may move its rider for the view to stay continuous.
+const VEHICLE_CORRECTION_CONTINUOUS_BLOCKS: f32 = 2.0;
+
+/// Restarts the camera's motion history, such as the hand's sway, when a vehicle correction
+/// moved the rider from `previous` to `position` too far to stay continuous. The view keeps its
+/// position source.
+pub(super) fn apply_vehicle_correction(
+    view: &mut LocalViewPose,
+    previous: [f32; 3],
+    position: [f32; 3],
+) {
+    let [previous, position] = [previous, position].map(bevy::prelude::Vec3::from_array);
+    if previous.distance(position) > VEHICLE_CORRECTION_CONTINUOUS_BLOCKS {
+        view.reanchor_camera();
+    }
+}
+
 /// Applies one committed local-player control event to the view pose, camera
 /// authority, and pending spawn anchor.
 ///
 /// MovePlayer owns rotation, which `rotation_filter` may replace; position follows the
 /// server except for rotation-only moves, which take [`apply_committed_aim`].
-/// Prediction corrections only reconcile movement.
+/// Prediction corrections only reconcile movement. [`apply_vehicle_correction`] takes vehicle
+/// corrections, which depend on how far the rider moved.
 pub(crate) fn apply_committed_control(
     control: CommittedControlEvent,
     view: &mut LocalViewPose,
@@ -45,7 +63,7 @@ pub(crate) fn apply_committed_control(
             resolved,
             ..
         } => {
-            view.set_rotation(bedrock_camera_rotation(yaw, pitch));
+            view.set_rotation(server_view_rotation(yaw, pitch));
             resolved
         }
         CommittedControlEvent::MovePlayer {
@@ -85,12 +103,8 @@ pub(crate) fn apply_committed_control(
             }
             resolved
         }
-        // The rider snapped to its corrected seat; the view keeps its position source.
-        CommittedControlEvent::VehicleMovementCorrection { .. } => {
-            view.reanchor_camera();
-            return;
-        }
-        CommittedControlEvent::SetTime { .. }
+        CommittedControlEvent::VehicleMovementCorrection { .. }
+        | CommittedControlEvent::SetTime { .. }
         | CommittedControlEvent::DimensionChangeAck { .. }
         | CommittedControlEvent::WorldClocks { .. }
         | CommittedControlEvent::DaylightCycle { .. }
@@ -153,7 +167,7 @@ fn apply_move_player_rotation(
 ) -> Option<[f32; 2]> {
     let applied = filtered_move_player_rotation(movement, view, rotation_filter)?;
     if applied != bedrock_view_degrees(view.rotation()) {
-        view.set_rotation(bedrock_camera_rotation(applied[0], applied[1]));
+        view.set_rotation(server_view_rotation(applied[0], applied[1]));
     }
     Some(applied)
 }
@@ -184,7 +198,7 @@ fn filtered_move_player_rotation(
     }
 }
 
-/// Bedrock yaw and pitch degrees of a view rotation; the inverse of [`bedrock_camera_rotation`].
+/// Bedrock yaw and pitch degrees of a view rotation; the inverse of [`session_world::bedrock_camera_rotation`].
 fn bedrock_view_degrees(rotation: bevy::prelude::Quat) -> [f32; 2] {
     let (yaw, pitch, _) = rotation.to_euler(bevy::prelude::EulerRot::YXZ);
     [
@@ -198,7 +212,7 @@ mod tests {
     use bevy::prelude::{EulerRot, Quat, Vec3};
     use {
         super::*, client_presentation::camera::CameraSettingsAuthority,
-        client_presentation::local_player::LocalViewPose,
+        client_presentation::local_player::LocalViewPose, session_world::bedrock_camera_rotation,
     };
 
     /// Passes every control through unchanged, as a client without teleport filters does.
@@ -375,6 +389,75 @@ mod tests {
         );
     }
 
+    /// Each way a server move or a mod's replacement places the view takes a pitch past vertical
+    /// upright, looking where it was sent.
+    #[test]
+    fn a_placed_pitch_past_vertical_keeps_its_look_direction_with_the_view_upright() {
+        use protocol::MovePlayerMode::{Rotation, Teleport};
+        let [yaw, pitch] = [30.0, 150.37];
+        let resolved = client_world::ResolvedServerPosition {
+            position: [3.0, 64.0, 8.0],
+            surface_anchor: None,
+        };
+        let moved = |mode, yaw, pitch| CommittedControlEvent::MovePlayer {
+            sequence: 1,
+            riding_actor_resolved: false,
+            source_cohort: None,
+            movement: protocol::MovePlayerEvent {
+                yaw,
+                pitch,
+                mode,
+                ..Default::default()
+            },
+            resolved,
+        };
+        let actor_moved = CommittedControlEvent::LocalActorMove {
+            sequence: 1,
+            movement: protocol::ActorMoveEvent {
+                dimension: 0,
+                runtime_id: 1,
+                position: [None; 3],
+                position_origin: protocol::ActorPositionOrigin::NetworkOffset,
+                pitch: None,
+                yaw: None,
+                head_yaw: None,
+                on_ground: Some(true),
+                teleported: false,
+                force_local_move: true,
+                player_mode: None,
+                source_tick: None,
+                interpolation: Default::default(),
+            },
+            aim: [yaw, pitch],
+            resolved,
+        };
+        for (case, control, in_place, replacement) in [
+            ("actor move", actor_moved, false, None),
+            ("teleport", moved(Teleport, yaw, pitch), false, None),
+            ("rotation", moved(Rotation, yaw, pitch), true, None),
+            ("mod", moved(Teleport, 0.0, 0.0), false, Some([yaw, pitch])),
+        ] {
+            let mut view = LocalViewPose::default();
+            let mut filter = |_: MovePlayerRotation| replacement;
+            if in_place {
+                let mut physics = gameplay::movement::LocalPhysicsController::default();
+                apply_committed_aim(control, &mut view, &mut physics, &mut filter);
+            } else {
+                apply_committed_control(
+                    control,
+                    &mut view,
+                    &mut CameraSettingsAuthority::default(),
+                    &mut None,
+                    &mut filter,
+                );
+            }
+            let [shown_yaw, shown_pitch] = bedrock_view_degrees(view.rotation());
+            assert!((shown_yaw - 210.0).abs() < 0.001, "{case}: {shown_yaw}");
+            assert!((shown_pitch - 29.63).abs() < 0.001, "{case}: {shown_pitch}");
+            assert!((view.rotation() * Vec3::Y).y > 0.0, "{case} turned over");
+        }
+    }
+
     #[test]
     fn a_rotation_only_move_turns_the_filtered_view_without_moving_the_eye() {
         for replacement in [None, Some([120.0, 45.0])] {
@@ -505,36 +588,43 @@ mod tests {
         assert_eq!(view.eye_translation(), Vec3::new(3.0, 64.0, 8.0));
         assert_eq!(anchor, Some([3, 8]));
     }
+
     #[test]
-    fn a_vehicle_snap_reanchors_camera_history_without_moving_the_eye() {
-        let mut settings = CameraSettingsAuthority::default();
-        let mut view = LocalViewPose::new(Vec3::new(1.0, 2.0, 3.0), Quat::IDENTITY);
+    fn a_far_vehicle_snap_reanchors_camera_history_without_moving_the_eye() {
+        let eye = Vec3::new(1.0, 2.0, 3.0);
+        let mut view = LocalViewPose::new(eye, Quat::IDENTITY);
         let previous_epoch = view.camera_reanchor_epoch();
-        let mut anchor = None;
-        apply_committed_control(
-            CommittedControlEvent::VehicleMovementCorrection {
-                sequence: 1,
-                correction: protocol::PlayerMovementCorrectionEvent {
-                    position: [40.0, 64.0, 40.0],
-                    delta: [0.0; 3],
-                    pitch: 0.0,
-                    yaw: 0.0,
-                    subject: protocol::MovementCorrectionSubject::Vehicle,
-                    on_ground: false,
-                    tick: 5,
-                    vehicle_angular_velocity: None,
-                },
-                vehicle_runtime_id: 7,
-                vehicle_revision: client_world::VehicleRevision { pose: 0, motion: 0 },
-            },
-            &mut view,
-            &mut settings,
-            &mut anchor,
-            &mut server_rotation,
-        );
+        apply_vehicle_correction(&mut view, eye.to_array(), [40.0, 64.0, 40.0]);
         assert_ne!(view.camera_reanchor_epoch(), previous_epoch);
-        assert_eq!(view.eye_translation(), Vec3::new(1.0, 2.0, 3.0));
-        assert_eq!(anchor, None);
+        assert_eq!(view.eye_translation(), eye);
+    }
+
+    /// A report of a tick the boat has rowed blocks past leaves the rider where it is when it
+    /// agrees with the prediction, so the hand's sway and the camera's motion history carry on.
+    #[test]
+    fn a_delayed_agreeing_vehicle_correction_keeps_the_camera_motion_history() {
+        use gameplay::test_support::lake;
+        let (mut movement, mut physics) = lake::boarded();
+        let forward = sim::MovementInput {
+            forward: 1.0,
+            ..sim::MovementInput::default()
+        };
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            let tick = simulation_clock::TICK_DURATION;
+            samples.extend(lake::row(&mut movement, &mut physics, tick, forward));
+        }
+        let correction = lake::agreeing_correction(&samples[11]);
+        let eye = Vec3::from_array(physics.render_eye_position().unwrap());
+        assert!(
+            eye.x - correction.position[0] > VEHICLE_CORRECTION_CONTINUOUS_BLOCKS,
+            "the boat rowed on from the reported tick: {eye} {correction:?}"
+        );
+        let mut view = LocalViewPose::new(eye, Quat::IDENTITY);
+        let previous_epoch = view.camera_reanchor_epoch();
+        let [previous, position] = lake::correct(&mut movement, &mut physics, correction);
+        apply_vehicle_correction(&mut view, previous, position);
+        assert_eq!(view.camera_reanchor_epoch(), previous_epoch);
     }
 
     #[test]

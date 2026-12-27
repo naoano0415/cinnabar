@@ -9,8 +9,9 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::bag::Bag;
+use super::data::SharedCollection;
 use super::spec::{Binding, Kind};
-use super::{Binder, CollectionItem, Node, Scope, Src, with_index};
+use super::{Binder, Node, Scope, Src, with_index};
 use crate::predicate::Scalar;
 use crate::tree::{ControlRef, Factory, ResolvedControl};
 
@@ -24,6 +25,8 @@ pub struct FactoryItem {
     pub name: Option<String>,
     pub vars: BTreeMap<String, Value>,
     pub values: BTreeMap<String, Scalar>,
+    /// Literal text for labels bound to `#text`. Expressions and edit boxes keep the bag value.
+    pub display_text: Option<Arc<str>>,
     pub born: f64,
     /// The collection cursor the created control's bindings read (a chat line
     /// reads its text from `chat_text_grid` at its own index).
@@ -73,10 +76,36 @@ impl FactoryItem {
         self
     }
 
+    /// Overrides a label's text before measurement without writing to bindings.
+    pub fn display_text(mut self, text: Option<Arc<str>>) -> Self {
+        self.display_text = text;
+        self
+    }
+
     /// Set a `#` property-bag value (keyed with the `#`).
     pub fn value(mut self, name: impl Into<String>, value: Scalar) -> Self {
         self.values.insert(name.into(), value);
         self
+    }
+}
+
+/// Only direct labels presenting the factory value qualify. Packs can compute their own captions.
+pub(super) fn label_text(node: &Node) -> Option<&Arc<str>> {
+    let text = node.scope.display_text.as_ref()?;
+    let original = node.scope.values.get("#text")?;
+    (node.src.get().control_type.as_deref() == Some("label")
+        && node.src.prop("text").and_then(Value::as_str) == Some("#text")
+        && node.own.get("#text") == Some(original))
+    .then_some(text)
+}
+
+/// Apply the literal after binding without overwriting a component's own text.
+pub(super) fn display_label(node: &Node, properties: &mut BTreeMap<String, Value>) {
+    if let Some(text) = label_text(node)
+        && properties.get("text") == properties.get("#text")
+    {
+        properties.insert("text".into(), Value::from(text.as_ref()));
+        properties.insert("localize".into(), Value::Bool(false));
     }
 }
 
@@ -88,23 +117,27 @@ type Creations<'c> = BTreeMap<&'c ControlRef, Option<Creation>>;
 
 impl<'a> Binder<'a> {
     /// The items a screen fed to this control's named factory.
-    pub(super) fn feed(&self, control: &ResolvedControl) -> Option<&'a [FactoryItem]> {
+    pub(super) fn feed(
+        &self,
+        control: &ResolvedControl,
+    ) -> Option<&'a SharedCollection<FactoryItem>> {
         let name = control.factory.as_ref()?.name.as_deref()?;
-        self.data.factories.get(name).map(AsRef::as_ref)
+        self.data.factories.get(name)
     }
 
     /// One control per fed item, oldest first: a `control_name` template as
     /// declared, else the item's `control_ids` entry with its own and the
     /// captured variables; an id the factory lacks creates nothing.
+    #[inline(never)]
     pub(super) fn expand_feed(
         &mut self,
         control: &ResolvedControl,
-        items: &[FactoryItem],
+        items: &SharedCollection<FactoryItem>,
         scope: &Scope,
     ) -> Vec<Node> {
         let mut nodes = Vec::new();
         let mut siblings = crate::layout::SiblingKeys::default();
-        for item in items {
+        for item in (0..items.len()).filter_map(|index| items.get(index)) {
             if !self.can_create() {
                 break;
             }
@@ -115,6 +148,7 @@ impl<'a> Binder<'a> {
 
     /// A step slider's marks, in runs sharing a control id. A mark that cannot be created
     /// ends its run, so a huge step count never retries it.
+    #[inline(never)]
     pub(super) fn expand_step_marks(
         &mut self,
         control: &ResolvedControl,
@@ -173,6 +207,7 @@ impl<'a> Binder<'a> {
         });
         // The item's property bag is readable throughout the created subtree.
         let mut item_scope = inner;
+        item_scope.display_text.clone_from(&item.display_text);
         item_scope.incarnation = Some(super::state::key_hash(
             item_scope.incarnation.unwrap_or(super::state::KEY_ROOT),
             &item
@@ -201,6 +236,7 @@ impl<'a> Binder<'a> {
 
     /// One control per collection item: a bound `#collection_length` decides
     /// the count, else the screen's collection, else the literal length.
+    #[inline(never)]
     pub(super) fn expand_factory(
         &mut self,
         control: &ResolvedControl,
@@ -213,14 +249,11 @@ impl<'a> Binder<'a> {
         let collection = collection_name(control);
         let key = collection.map(|collection| self.collection_key(collection, scope));
         let data = self.data;
-        let supplied: Option<&[CollectionItem]> = key
-            .as_ref()
-            .and_then(|key| data.collections.get(key))
-            .map(|items| &**items);
+        let supplied = key.as_ref().and_then(|key| data.collections.get(key));
         let roles = match (&node.native.collection_length, supplied) {
             // A bound count takes each instance's role from its supplied item.
-            (Some(length), _) => Roles::bound(length, supplied.unwrap_or_default()),
-            (None, Some(items)) => Roles::supplied(items),
+            (Some(length), _) => Roles::bound(length, supplied),
+            (None, Some(items)) => Roles::supplied(Some(items)),
             (None, None) => Roles::unsupplied(factory, &node.own),
         };
         let mut made = Creations::new();
@@ -365,22 +398,22 @@ struct Roles<'a> {
     /// Control ids an array `#collection_length` lists.
     ids: &'a [Value],
     /// Supplied items, whose roles fill in where `ids` has none.
-    items: &'a [CollectionItem],
+    items: Option<&'a SharedCollection>,
     count: usize,
 }
 
 impl<'a> Roles<'a> {
     /// One instance per supplied item.
-    fn supplied(items: &'a [CollectionItem]) -> Self {
+    fn supplied(items: Option<&'a SharedCollection>) -> Self {
         Self {
             ids: &[],
             items,
-            count: items.len(),
+            count: items.map_or(0, SharedCollection::len),
         }
     }
 
     /// One instance per listed control id.
-    fn ids(ids: &'a [Value], items: &'a [CollectionItem]) -> Self {
+    fn ids(ids: &'a [Value], items: Option<&'a SharedCollection>) -> Self {
         Self {
             ids,
             items,
@@ -389,7 +422,7 @@ impl<'a> Roles<'a> {
     }
 
     /// Roles for a bound `#collection_length`: one per control id, or that many instances.
-    fn bound(length: &'a Value, items: &'a [CollectionItem]) -> Self {
+    fn bound(length: &'a Value, items: Option<&'a SharedCollection>) -> Self {
         match length {
             Value::Array(ids) => Self::ids(ids, items),
             other => Self {
@@ -405,23 +438,26 @@ impl<'a> Roles<'a> {
     /// number makes that many only for a `control_name` template.
     fn unsupplied(factory: &Factory, own: &'a Bag) -> Self {
         match own.get("#collection_length") {
-            Some(Scalar::Json(Value::Array(ids))) => Self::ids(ids, &[]),
+            Some(Scalar::Json(Value::Array(ids))) => Self::ids(ids, None),
             Some(length) if factory.control_name.is_some() => Self {
                 ids: &[],
-                items: &[],
+                items: None,
                 count: length.as_number().unwrap_or(0.0).max(0.0) as usize,
             },
-            _ => Self::supplied(&[]),
+            _ => Self::supplied(None),
         }
     }
 
     /// Instances whose role can differ; every later one has none.
     fn listed(&self) -> usize {
-        self.ids.len().max(self.items.len()).min(self.count)
+        self.ids
+            .len()
+            .max(self.items.map_or(0, SharedCollection::len))
+            .min(self.count)
     }
 
     fn get(&self, index: usize) -> Option<&'a str> {
-        let item = self.items.get(index);
+        let item = self.items.and_then(|items| items.get(index));
         self.ids
             .get(index)
             .and_then(Value::as_str)

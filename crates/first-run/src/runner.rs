@@ -39,6 +39,9 @@ impl std::error::Error for Cancelled {}
 pub(super) struct Selection {
     pub stale: Vec<String>,
     pub needs_pack: bool,
+    /// A retry opportunity during foreground setup, never a reason to block launch.
+    #[serde(default)]
+    pub needs_java_font: bool,
 }
 
 impl Selection {
@@ -112,9 +115,17 @@ impl Compiler<'_> {
     }
 
     /// Rebuilds the stale carriers in `out`, handing each progress event to `progress`.
-    pub(super) fn prepare(&self, out: &Path, progress: impl FnMut(&Event)) -> Result<()> {
+    pub(super) fn prepare(
+        &self,
+        out: &Path,
+        fetch_font: bool,
+        progress: impl FnMut(&Event),
+    ) -> Result<()> {
         let mut args = self.prepare_args(out);
         args.push("--json".into());
+        if fetch_font {
+            args.push("--accept-eula".into());
+        }
         self.prepare_with(&args, progress)
     }
 
@@ -433,7 +444,7 @@ mod tests {
             let running = scope.spawn(|| compiler.run(&args, |_| {}));
             let path = dir.path().join("descendant");
             let mut descendant = None;
-            test_time::wait_until(Duration::from_secs(5), || {
+            let descendant = test_time::wait_until(Duration::from_secs(5), || {
                 descendant = fs::read_to_string(&path)
                     .ok()
                     .and_then(|contents| {
@@ -444,19 +455,20 @@ mod tests {
                     })
                     .and_then(rustix::process::Pid::from_raw);
                 descendant.is_some()
-            });
+            })
+            .then_some(descendant)
+            .flatten();
             cancel.store(true, Ordering::Relaxed);
             assert!(running.join().unwrap().unwrap_err().is::<Cancelled>());
             descendant.expect("the compiler must publish a complete descendant PID")
         });
-        test_time::wait_until(Duration::from_secs(1), || {
+        let stopped = test_time::wait_until(Duration::from_secs(1), || {
             rustix::process::test_kill_process(pid).is_err()
         });
-        let alive = rustix::process::test_kill_process(pid).is_ok();
-        if alive {
+        if !stopped {
             let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
         }
-        assert!(!alive, "setup left its descendant running");
+        assert!(stopped, "setup left its descendant running");
     }
 
     #[cfg(unix)]
@@ -535,7 +547,11 @@ mod tests {
         let check: Selection =
             serde_json::from_str(r#"{"current":false,"stale":["font"],"needs_pack":false}"#)
                 .unwrap();
-        assert!(!check.is_current() && !check.needs_pack);
+        assert!(!check.is_current() && !check.needs_pack && !check.needs_java_font);
+        let fallback: Selection =
+            serde_json::from_str(r#"{"stale":[],"needs_pack":false,"needs_java_font":true}"#)
+                .unwrap();
+        assert!(fallback.is_current() && fallback.needs_java_font);
     }
 
     #[test]

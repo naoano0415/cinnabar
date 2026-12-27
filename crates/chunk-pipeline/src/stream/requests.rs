@@ -21,7 +21,6 @@ pub(super) struct SubChunkRequests {
     pub(super) recovery_cursor: Option<ChunkKey>,
     pub(super) transport: BTreeMap<u64, SubChunkRequestReceipt>,
     next_identity: u64,
-    pub(super) last_player_chunk: Option<ChunkKey>,
 }
 
 impl SubChunkRequests {
@@ -184,11 +183,8 @@ impl WorldStream {
         loop {
             self.pump_deferred_recovery_requests();
             let mut popped = false;
-            while let Some(request) = self.requests.queue.pop_next(
-                self.requests.last_player_chunk,
-                &self.publisher.required_columns,
-            ) {
-                let _ = self.requests.queue.confirm_popped(&request);
+            while let Some(request) = self.requests.queue.pop_next() {
+                self.requests.queue.confirm_popped(&request);
                 ready.push(request);
                 popped = true;
             }
@@ -200,10 +196,7 @@ impl WorldStream {
     }
     pub fn pop_next_request(&mut self) -> Option<PendingSubChunkRequest> {
         self.pump_deferred_recovery_requests();
-        self.requests.queue.pop_next(
-            self.requests.last_player_chunk,
-            &self.publisher.required_columns,
-        )
+        self.requests.queue.pop_next()
     }
 
     pub fn retry_request_front(
@@ -228,6 +221,21 @@ impl WorldStream {
             .values()
             .fold(0, |total, pending| total.saturating_add(pending.len()))
     }
+
+    /// Publishes a requested column after every slot has been accounted for.
+    pub(super) fn finish_requested_column(&mut self, key: ChunkKey) {
+        if !self.requests.collision_failures.contains(&key) {
+            if self.authority.mark_chunk_loaded(key).is_err() {
+                self.unload_column(key);
+                self.record_normalization_error(NormalizationErrorReason::BlockMutationFailure);
+                return;
+            }
+            self.residency.loaded_columns.insert(key);
+            self.note_far_column_complete(key);
+        }
+        self.settle_light_column(key);
+    }
+
     pub(super) fn enqueue_request(
         &mut self,
         key: ChunkKey,
@@ -240,16 +248,7 @@ impl WorldStream {
             if let Some(sequence) = sequence {
                 self.cancel_request_reservation(sequence);
             }
-            if self.requests.collision_failures.contains(&key) {
-                return;
-            }
-            self.residency.loaded_columns.insert(key);
-            if self.authority.mark_chunk_loaded(key).is_err() {
-                self.unload_column(key);
-                self.record_normalization_error(NormalizationErrorReason::BlockMutationFailure);
-            } else {
-                self.note_far_column_complete(key);
-            }
+            self.finish_requested_column(key);
             return;
         }
         let demand = self.requests.allocate_identity();
@@ -277,19 +276,7 @@ impl WorldStream {
                         )
                     })
                     .collect::<PendingSubChunkColumn>();
-                if expected.is_empty() {
-                    self.residency.loaded_columns.insert(key);
-                    if self.authority.mark_chunk_loaded(key).is_err() {
-                        self.unload_column(key);
-                        self.record_normalization_error(
-                            NormalizationErrorReason::BlockMutationFailure,
-                        );
-                    } else {
-                        self.note_far_column_complete(key);
-                    }
-                } else {
-                    self.requests.requested.insert(key, expected);
-                }
+                self.requests.requested.insert(key, expected);
             }
             None => {
                 self.record_normalization_error(NormalizationErrorReason::RequestEncodingFailure)
@@ -435,7 +422,7 @@ mod cleanup_tests {
             requests.deferred_recovery.push_back(request(column));
             if x < OUTBOUND_REQUEST_CAPACITY as i32 {
                 requests.queue.push_ready(request(column), false);
-                requests.queue.pop_next(None, &BTreeSet::new()).unwrap();
+                requests.queue.pop_next().unwrap();
             }
         }
         for x in 0..OUTBOUND_REQUEST_CAPACITY as i32 {
@@ -461,19 +448,12 @@ mod cleanup_tests {
         assert_eq!(requests.correlated_attempts.len(), 0);
         assert_eq!(requests.admitted_replies.len(), 0);
         assert!(
-            requests.queue.pop_next(None, &BTreeSet::new()).is_none(),
+            requests.queue.pop_next().is_none(),
             "the reservation survives retirement"
         );
         assert!(requests.queue.replace_reservation(7, request(survivor)));
         for _ in 0..2 {
-            assert_eq!(
-                requests
-                    .queue
-                    .pop_next(None, &BTreeSet::new())
-                    .unwrap()
-                    .chunk,
-                survivor
-            );
+            assert_eq!(requests.queue.pop_next().unwrap().chunk, survivor);
         }
         eprintln!("request retirement: columns={columns} total_visits={total} max_visits={max}");
         assert_eq!(max, 6, "retirement visits only its own request records");

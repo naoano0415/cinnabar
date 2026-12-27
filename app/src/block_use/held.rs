@@ -79,6 +79,10 @@ pub(super) fn maintain_block_use(
             .stream()
             .map(|stream| stream.authority()),
     );
+    if context.food_hold.captured().is_some() {
+        runtime.clear_press();
+        use_phase = Default::default();
+    }
     if vetoed {
         use_phase.pressed = false;
     }
@@ -151,11 +155,10 @@ pub(super) fn maintain_block_use(
             break;
         };
         if actor_use::produce(
-            &context,
+            &mut context,
             &mut runtime,
             &selection,
-            &player_runtime,
-            pick,
+            &pick,
             &state,
             input_mode,
             trigger,

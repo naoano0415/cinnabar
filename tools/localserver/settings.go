@@ -26,10 +26,15 @@ const (
 	localChunkTransactions = 64
 )
 
+// serverKeyFile holds the private key that identifies a world's server to clients.
+const serverKeyFile = "server_identity_key.pem"
+
 const maxPlayers = 4 // one local player plus a reconnect overlapping its predecessor
 
 // settings are the per-world options the core passes on the command line.
 type settings struct {
+	parityCapture                           string
+	fogReset                                bool
 	totemTest, totemTexture                 bool
 	primitiveShapes, cameraTest, actorBurst bool
 	containerTitleTest                      bool
@@ -67,6 +72,8 @@ func parseSettings(args []string, stderr io.Writer) (settings, error) {
 	var s settings
 	flags := flag.NewFlagSet("bedrock-local-server", flag.ContinueOnError)
 	flags.SetOutput(stderr)
+	flags.StringVar(&s.parityCapture, "parity-capture", "", "write the first play session to a new CNBRCAP2 file")
+	flags.BoolVar(&s.fogReset, "fog-reset", false, "run the fog stack fixture on join")
 	flags.BoolVar(&s.terrainFixture, "terrain-fixture", false, "serve deterministic synthetic hills, caves, trees and water")
 	flags.BoolVar(&s.blockGallery, "block-gallery", false, "serve every selected palette state in a labelled rendering gallery")
 	flags.StringVar(&s.blockGalleryFilter, "block-gallery-filter", "*", "comma-separated block identifier globs, for example *stairs,*glass*")
@@ -74,7 +81,7 @@ func parseSettings(args []string, stderr io.Writer) (settings, error) {
 	flags.IntVar(&s.terrainFixtureRadius, "terrain-fixture-radius", terrainDefaultRadius, "synthetic pregeneration radius in chunks")
 	flags.BoolVar(&s.primitiveShapes, "primitive-shapes", false, "emit a debug-shape gallery; /shapes, /shapes update, /shapes clear")
 	flags.StringVar(&s.dir, "dir", "", "world data directory")
-	flags.StringVar(&s.addr, "addr", "", "loopback UDP listen address")
+	flags.StringVar(&s.addr, "addr", "", "loopback TCP signaling address")
 	flags.StringVar(&s.name, "name", "World", "world display name")
 	flags.StringVar(&s.gameMode, "game-mode", "survival", "survival, creative or adventure")
 	flags.StringVar(&s.diff, "difficulty", "normal", "peaceful, easy, normal or hard")
@@ -122,6 +129,9 @@ func parseSettings(args []string, stderr io.Writer) (settings, error) {
 	}
 	if s.terrainFixtureRadius < terrainMinRadius || s.terrainFixtureRadius > terrainMaxRadius {
 		return settings{}, fmt.Errorf("terrain fixture radius must be %d..%d", terrainMinRadius, terrainMaxRadius)
+	}
+	if s.fogReset && (s.opaqueOverdraw || s.terrainFixture || s.terrainFixtureGenerate || s.blockGallery || s.gameMode == "creative") {
+		return settings{}, errors.New("-fog-reset needs a damageable game mode and its own generator")
 	}
 	if s.opaqueOverdraw && (s.terrainFixture || s.terrainFixtureGenerate) {
 		return settings{}, errors.New("-opaque-overdraw and -terrain-fixture select different generators")
@@ -209,7 +219,9 @@ func (s settings) worldDifficulty() (world.Difficulty, error) {
 func (s settings) userConfig() server.UserConfig {
 	uc := server.DefaultConfig()
 	uc.Network.Address = s.addr
-	uc.Network.Transport = []string{"raknet"}
+	// Kept with the world, so a client asks whether to trust the server only once.
+	uc.Network.NetherNet.KeyFile = filepath.Join(s.dir, serverKeyFile)
+	uc.Network.NetherNet.UDPPorts = "" // chosen by the system, so servers can run side by side
 	uc.Server.Name = s.name
 	uc.Server.AuthEnabled = false
 	uc.Server.DisableJoinQuitMessages = true
@@ -220,7 +232,7 @@ func (s settings) userConfig() server.UserConfig {
 	uc.Players.MaxCount = maxPlayers
 	uc.Players.MaximumChunkRadius = 255
 	uc.Resources.Folder = s.resourcesDir()
-	if s.opaqueOverdraw || s.blockGallery {
+	if s.opaqueOverdraw || s.blockGallery || s.fogReset {
 		uc.World.SaveData = false
 		uc.Players.SaveData = false
 	}
@@ -245,6 +257,10 @@ func (s settings) applyTo(worlds ...*world.World) {
 	for _, w := range worlds {
 		w.SetDefaultGameMode(mode)
 		w.SetDifficulty(difficulty)
+		if s.fogReset {
+			freezeTerrainFixture(w)
+			w.SetSpawn(fogSpawn)
+		}
 		if s.terrainFixture {
 			freezeTerrainFixture(w)
 		}

@@ -104,6 +104,17 @@ pub(super) fn disconnect_local_world_offline() -> Fixture {
     Fixture::Menu(view)
 }
 
+/// Shows a join the core ended because the server never answered the login.
+pub(super) fn disconnect_login_unanswered() -> Fixture {
+    let Fixture::Menu(mut view) = disconnect() else {
+        unreachable!()
+    };
+    view.disconnect_message = Some(launcher::menu::disconnect::from_server(
+        bridge::contract::DISCONNECT_KEY_LOGIN_UNANSWERED,
+    ));
+    Fixture::Menu(view)
+}
+
 /// Shows an unreachable destination under the failed-connection title.
 pub(super) fn connect_failed() -> Fixture {
     let Fixture::Menu(mut view) = disconnect() else {
@@ -208,8 +219,41 @@ pub(super) fn reset_settings() -> Fixture {
     ))
 }
 
-/// Play keyboard focus, joined Realm selection and leave confirmation.
+/// Two saved servers before and after the first avatar finishes downloading.
+fn server_avatars(loaded: bool) -> Fixture {
+    let mut view = menu();
+    view.screen = MenuScreen::Servers;
+    view.servers = ["Meadow", "Harbour"]
+        .into_iter()
+        .map(|name| launcher::menu::SavedServer {
+            name: name.into(),
+            address: format!("{}.invalid", name.to_lowercase()),
+            favorite: false,
+            last_joined_unix: 0,
+        })
+        .collect();
+    view.feeds.select_saved(0);
+    if loaded {
+        Arc::make_mut(&mut view.feeds.server_avatars)
+            .insert(view.servers[0].address.clone(), Some("meadow.png".into()));
+    }
+    Fixture::Menu(Box::new(view))
+}
+
+/// Saved servers, Play keyboard focus, joined Realm selection and leave confirmation.
 pub(super) const STATES: &[State] = &[
+    State {
+        name: "server-avatars-before",
+        size: SIZE,
+        gui_scale: GUI_SCALE,
+        fixture: || server_avatars(false),
+    },
+    State {
+        name: "server-avatars",
+        size: SIZE,
+        gui_scale: GUI_SCALE,
+        fixture: || server_avatars(true),
+    },
     State {
         name: "play-worlds-keyboard-focus",
         size: SIZE,
@@ -274,6 +318,27 @@ pub(super) fn play_worlds() -> Fixture {
     Fixture::Menu(Box::new(view))
 }
 
+/// Shows the Worlds tab with two LAN worlds above a saved world.
+pub(super) fn play_worlds_lan() -> Fixture {
+    let Fixture::Menu(mut view) = play_worlds() else {
+        unreachable!("play_worlds is a menu fixture")
+    };
+    let lan = |address: &str, game_mode: &str, players: &str| launcher::menu::MenuLanCard {
+        level_name: "Bedrock level".to_owned(),
+        server_name: "Dedicated Server".to_owned(),
+        game_mode: game_mode.to_owned(),
+        hardcore: false,
+        players: players.to_owned(),
+        address: address.to_owned(),
+    };
+    view.lan_worlds = vec![
+        lan("lan/12345", "Creative", "1/10 players"),
+        lan("lan/67890", "Survival", "0/10 players"),
+    ]
+    .into();
+    Fixture::Menu(view)
+}
+
 /// The Worlds tab while a controller drives the menu, showing the bumper hints.
 pub(super) fn play_worlds_gamepad() -> Fixture {
     let Fixture::Menu(mut view) = play_worlds() else {
@@ -306,15 +371,9 @@ pub(super) fn play_worlds_importing() -> Fixture {
 
 /// Drives Create World through the real menu while the Docker probe reports `reason`.
 pub(super) fn docker_prompt(reason: launcher::local_worlds::world::UnavailableReason) -> Fixture {
-    use launcher::local_worlds::world::{Prefs, Setup, SetupState, WorldStatus};
+    use launcher::local_worlds::world::{BdsStatus, Prefs, Setup, SetupState};
     use launcher::local_worlds::{Event, Input, WorldsMenu};
-    let status = WorldStatus {
-        state: bridge::WorldState::Idle,
-        world_id: None,
-        backend: None,
-        paused: false,
-        pause_supported: true,
-        error: None,
+    let status = BdsStatus {
         setup: Some(Setup {
             state: SetupState::Unsupported,
             version: None,
@@ -327,8 +386,7 @@ pub(super) fn docker_prompt(reason: launcher::local_worlds::world::UnavailableRe
             runtime: "none".into(),
             reason: None,
         }),
-        backend_unavailable_reason: Some(reason),
-        max_players: None,
+        unavailable: Some(reason),
     };
     let mut worlds = WorldsMenu::default();
     let _ = worlds.apply(Event::Prefs(Prefs::default(), status.clone()));
@@ -418,6 +476,36 @@ pub(super) fn world_create(tab: usize) -> Fixture {
     Fixture::Menu(Box::new(view))
 }
 
+/// Shows a Create World tab with Rust BDS chosen as the server.
+fn world_create_unastar(tab: usize) -> Fixture {
+    let Fixture::Menu(mut view) = world_create(tab) else {
+        unreachable!("world_create is a menu fixture")
+    };
+    view.local.create.backend = bridge::Backend::Unastar;
+    Fixture::Menu(view)
+}
+
+/// Opens a saved Rust BDS world's Cheats tab with cheats on.
+fn world_edit_unastar_cheats() -> Fixture {
+    use launcher::local_worlds::{Event, Input, Tab, WorldsMenu, options::WorldOption};
+    let Fixture::Menu(mut view) = world_edit_advanced() else {
+        unreachable!()
+    };
+    let mut world = view.local.edited.take().expect("an edited world");
+    world.backend = bridge::Backend::Unastar;
+    let mut worlds = WorldsMenu::default();
+    let _ = worlds.apply(Event::Listed(vec![world]));
+    for input in [
+        Input::BeginEdit(0),
+        Input::SelectTab(Tab::Cheats),
+        Input::SetOption(WorldOption::ActivateCheats, 1),
+    ] {
+        let _ = worlds.update(input);
+    }
+    view.local = worlds.view();
+    Fixture::Menu(view)
+}
+
 /// Shows the preserved-save error without starting a server.
 pub(super) fn world_legacy_conversion() -> Fixture {
     let mut view = menu();
@@ -456,6 +544,43 @@ pub(super) fn world_edit_advanced() -> Fixture {
     Fixture::Menu(view)
 }
 
+/// Shows the pack tab at `tab` of an edited BDS world carrying a few packs.
+pub(super) fn world_edit_packs(tab: usize, error: Option<&str>) -> Fixture {
+    use launcher::local_worlds::packs::{WorldPack, WorldPacks};
+    let Fixture::Menu(mut view) = world_edit_advanced() else {
+        unreachable!()
+    };
+    let pack = |name: &str, id: &str, external: bool| WorldPack {
+        id: id.into(),
+        version: [1, 2, 0],
+        name: name.into(),
+        description: if external {
+            String::new()
+        } else {
+            "Original artwork for the arena".into()
+        },
+        external,
+    };
+    view.local.tab = launcher::local_worlds::Tab::ALL[tab];
+    view.local.packs = Some(WorldPacks {
+        resource: vec![
+            pack(
+                "Arena textures",
+                "11111111-1111-4111-8111-111111111111",
+                false,
+            ),
+            pack("Sky overlay", "22222222-2222-4222-8222-222222222222", false),
+        ],
+        behaviour: vec![pack(
+            "33333333-3333-4333-8333-333333333333",
+            "33333333-3333-4333-8333-333333333333",
+            true,
+        )],
+    });
+    view.local.pack_error = error.map(str::to_owned);
+    Fixture::Menu(view)
+}
+
 /// Create and edit world-form states, one per tab plus the tall full-advanced view.
 pub(super) const WORLD_FORM_STATES: &[State] = &[
     State {
@@ -469,6 +594,24 @@ pub(super) const WORLD_FORM_STATES: &[State] = &[
         size: SIZE,
         gui_scale: GUI_SCALE,
         fixture: || world_create(0),
+    },
+    State {
+        name: "world-create-unastar",
+        size: SIZE,
+        gui_scale: GUI_SCALE,
+        fixture: || world_create_unastar(0),
+    },
+    State {
+        name: "world-create-unastar-advanced",
+        size: [1280, 2048],
+        gui_scale: GUI_SCALE,
+        fixture: || world_create_unastar(1),
+    },
+    State {
+        name: "world-edit-unastar-cheats",
+        size: SIZE,
+        gui_scale: GUI_SCALE,
+        fixture: world_edit_unastar_cheats,
     },
     State {
         name: "world-create-advanced",
@@ -517,5 +660,17 @@ pub(super) const WORLD_FORM_STATES: &[State] = &[
         size: SIZE,
         gui_scale: GUI_SCALE,
         fixture: world_edit_advanced,
+    },
+    State {
+        name: "world-edit-resource-packs",
+        size: SIZE,
+        gui_scale: GUI_SCALE,
+        fixture: || world_edit_packs(4, None),
+    },
+    State {
+        name: "world-edit-behaviour-packs",
+        size: SIZE,
+        gui_scale: GUI_SCALE,
+        fixture: || world_edit_packs(5, Some("the file holds no behaviour pack")),
     },
 ];

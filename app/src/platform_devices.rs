@@ -3,12 +3,15 @@
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::{
     app::App,
+    ecs::system::SystemParam,
     input::{
         ButtonInput, InputSystems,
+        gamepad::{Gamepad, GamepadAxis, GamepadButton, GamepadEvent},
         keyboard::KeyCode,
         touch::{TouchInput, TouchPhase},
     },
-    prelude::{IntoScheduleConfigs, Local, PreUpdate, Res},
+    prelude::{DetectChanges, IntoScheduleConfigs, PreUpdate, Ref, Res},
+    window::Window,
 };
 use bevy::{
     ecs::entity::Entity,
@@ -17,8 +20,8 @@ use bevy::{
         mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel},
     },
     math::Vec2,
-    prelude::{DetectChangesMut, MessageReader, Messages, Query, ResMut, Resource, With},
-    window::{CursorMoved, PrimaryWindow, Window, WindowEvent},
+    prelude::{Local, MessageReader, MessageWriter, Query, ResMut, Resource, With},
+    window::{PrimaryWindow, RawCursorMoved, WindowEvent},
 };
 #[cfg(not(target_arch = "wasm32"))]
 use client_shell::{
@@ -28,25 +31,29 @@ use client_shell::{
 use client_state::ConnectedPhysicalDevices;
 #[cfg(not(target_arch = "wasm32"))]
 use client_state::{DetectedGameplayInputMode, EffectiveGameplayInputMode};
+#[cfg(not(target_arch = "wasm32"))]
+use semantic_input::InputMode;
 
 pub mod ingress;
 
-/// Registers physical device tracking, platform mouse ingress and automatic `Touch` /
-/// `KeyboardMouse` arbitration for platforms whose edge reports physical devices (Android).
-///
-/// Other platforms leave the input-mode resources absent, so their keyboard, mouse and touch
-/// routing is unchanged.
+/// Android reports physical device counts and captured mouse events through the activity.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn configure_hybrid_input(app: &mut App) {
+pub(crate) fn configure_android_devices(app: &mut App) {
     app.init_resource::<ConnectedPhysicalDevices>()
-        .init_resource::<PlatformMouseActivity>()
         .init_resource::<PlatformButtonModifiers>()
-        .insert_resource(DetectedGameplayInputMode(semantic_input::InputMode::Touch))
-        .insert_resource(EffectiveGameplayInputMode(semantic_input::InputMode::Touch))
         .add_systems(
             PreUpdate,
-            (sync_connected_physical_devices, drain_platform_mouse_events).before(InputSystems),
-        )
+            (sync_connected_physical_devices, drain_platform_mouse_events)
+                .before(bevy::window::WindowEventSystems),
+        );
+}
+
+/// Selects the mobile controls before the first gameplay touch is sampled.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn configure_hybrid_input(app: &mut App) {
+    app.init_resource::<PlatformMouseActivity>()
+        .insert_resource(DetectedGameplayInputMode(InputMode::Touch))
+        .insert_resource(EffectiveGameplayInputMode(InputMode::Touch))
         .add_systems(
             PreUpdate,
             (
@@ -81,17 +88,83 @@ pub struct PreviousDeviceCounts {
     pub keyboards: u32,
 }
 
-/// Automatically arbitrates between `Touch` and `KeyboardMouse` modes based on
-/// physical device connections, physical mouse/keyboard activity, and gameplay touch contacts.
+/// A held stick or trigger must not reclaim input when an unrelated control changes.
+#[cfg(not(target_arch = "wasm32"))]
+fn gamepad_used(pads: &Query<Ref<Gamepad>>, events: &mut MessageReader<GamepadEvent>) -> bool {
+    let mut used = pads
+        .iter()
+        .any(|pad| pad.is_added() || pad.get_just_pressed().next().is_some());
+    for event in events.read() {
+        used |= match event {
+            GamepadEvent::Button(button) => {
+                matches!(
+                    button.button,
+                    GamepadButton::LeftTrigger2 | GamepadButton::RightTrigger2
+                ) && button.value > 0.0
+                    && pads.contains(button.entity)
+            }
+            GamepadEvent::Axis(axis) => pads.get(axis.entity).is_ok_and(|pad| {
+                let stick = match axis.axis {
+                    GamepadAxis::LeftStickX | GamepadAxis::LeftStickY => pad.left_stick(),
+                    GamepadAxis::RightStickX | GamepadAxis::RightStickY => pad.right_stick(),
+                    _ => return false,
+                };
+                stick.length() > semantic_input::DEFAULT_GAMEPAD_DEADZONE
+            }),
+            GamepadEvent::Connection(_) => false,
+        };
+    }
+    used
+}
+
+/// UI claims last one frame, so remember which fingers began in gameplay until they lift.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(SystemParam)]
+pub(crate) struct GameplayTouches<'w, 's> {
+    input: MessageReader<'w, 's, TouchInput>,
+    claimed: Option<Res<'w, crate::ui_runtime::touch_pointer::UiTouchStarts>>,
+    held: Local<'s, std::collections::HashSet<u64>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GameplayTouches<'_, '_> {
+    /// A release counts for its final frame. Cancellation and loss of gameplay ownership do not.
+    fn active(&mut self, gameplay_active: bool) -> bool {
+        if !gameplay_active {
+            self.input.clear();
+            self.held.clear();
+            return false;
+        }
+        let claimed: &[u64] = self.claimed.as_deref().map_or(&[], |starts| &starts.0);
+        let mut released = false;
+        for touch in self.input.read() {
+            match touch.phase {
+                TouchPhase::Started if !claimed.contains(&touch.id) => {
+                    self.held.insert(touch.id);
+                }
+                TouchPhase::Ended => released |= self.held.remove(&touch.id),
+                TouchPhase::Started | TouchPhase::Canceled => {
+                    self.held.remove(&touch.id);
+                }
+                TouchPhase::Moved => {}
+            }
+        }
+        released || !self.held.is_empty()
+    }
+}
+
+/// Switches on physical input or an unclaimed gameplay touch, keeping the mode on idle frames.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn arbitrate_gameplay_input_mode(
-    devices: Res<ConnectedPhysicalDevices>,
+    devices: Option<Res<ConnectedPhysicalDevices>>,
     mut prev_counts: Local<PreviousDeviceCounts>,
     mouse_activity: Option<Res<PlatformMouseActivity>>,
     keys: Option<Res<ButtonInput<KeyCode>>>,
-    mut touch_input: MessageReader<TouchInput>,
-    claimed_touches: Option<Res<crate::ui_runtime::touch_pointer::UiTouchStarts>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    pads: Query<Ref<Gamepad>>,
+    mut pad_events: MessageReader<GamepadEvent>,
+    mut touches: GameplayTouches,
     player: Option<Res<client_state::PlayerRuntime>>,
     ui: Option<Res<UiRuntimeResource>>,
     menu: Option<Res<MenuRuntime>>,
@@ -100,19 +173,19 @@ pub(crate) fn arbitrate_gameplay_input_mode(
     mut detected: ResMut<DetectedGameplayInputMode>,
     mut effective: ResMut<EffectiveGameplayInputMode>,
 ) {
-    let mut target_mode = None;
+    // iOS forwards hardware events without Android's device counts.
+    let mouse_active = mouse_activity.is_some_and(|activity| activity.0)
+        && devices.as_ref().is_none_or(|devices| devices.mice > 0);
+    let window = windows.single().ok();
+    let typed_backspace = devices.is_none() && window.is_some_and(|w| w.ime_enabled);
+    let keyboard_active = devices.as_ref().is_none_or(|devices| devices.keyboards > 0)
+        && keys.as_ref().is_some_and(|keys| {
+            keys.get_just_pressed()
+                .any(|key| client_shell::input_activity::physical_key(*key, typed_backspace))
+        });
+    let gamepad_active = gamepad_used(&pads, &mut pad_events);
 
-    // 1. Physical mouse activity, from the platform rather than touch-emulated UI presses:
-    let mouse_active = mouse_activity.is_some_and(|activity| activity.0) && devices.mice > 0;
-
-    // 2. Physical keyboard activity. Unidentified keys include the platform Back gesture.
-    let has_key_press = keys.as_ref().is_some_and(|k| {
-        k.get_just_pressed()
-            .any(|key| !matches!(key, KeyCode::Unidentified(_)))
-    });
-    let keyboard_active = has_key_press && devices.keyboards > 0;
-
-    // 3. Device connection / disconnection transitions:
+    let devices = devices.as_deref().copied().unwrap_or_default();
     let mice_arrived = prev_counts.mice == 0 && devices.mice > 0;
     let keyboards_arrived = prev_counts.keyboards == 0 && devices.keyboards > 0;
     let all_disconnected = devices.mice == 0 && devices.keyboards == 0;
@@ -122,60 +195,53 @@ pub(crate) fn arbitrate_gameplay_input_mode(
     prev_counts.mice = devices.mice;
     prev_counts.keyboards = devices.keyboards;
 
-    // Touch starts are read every frame, so a start that loses this frame's arbitration cannot
-    // switch modes on a later one.
-    // Evaluate live UI and menu visibility directly so arbitration never suffers
-    // from single-frame lag compared to the Update-phase ScreenFocus publication.
+    // ScreenFocus is published later in Update, so prefer live screen state.
     let gameplay_active = match (player.as_deref(), ui.as_deref(), menu.as_deref()) {
         (Some(player), Some(ui_res), menu_res) => {
             let absorbed = client_shell::screen_policy::absorbs_input(
                 player,
                 Some(&ui_res.0),
                 menu_res,
-                presentation.as_deref().map(|p| &p.0),
+                presentation.as_deref().map(|p| &*p.0),
             );
-            !absorbed
-                && !ui_res.ui_focused(player)
-                && !menu_res.is_some_and(MenuRuntime::is_visible)
+            !absorbed && !ui_res.ui_focused(player)
         }
         _ => screen_focus
             .as_ref()
             .is_none_or(|focus| !focus.absorbs_input && !focus.menu_visible && !focus.ui_focused),
     };
 
-    let mut gameplay_touch_started = false;
-    for touch in touch_input.read() {
-        if touch.phase == TouchPhase::Started {
-            let is_ui_touch = claimed_touches
-                .as_ref()
-                .is_some_and(|claimed| claimed.0.contains(&touch.id));
-            if !is_ui_touch && gameplay_active {
-                gameplay_touch_started = true;
-            }
+    let gameplay_active = gameplay_active
+        && !menu.as_deref().is_some_and(MenuRuntime::is_visible)
+        && window.is_none_or(|window| window.focused);
+
+    let target_mode = if touches.active(gameplay_active) {
+        InputMode::Touch
+    } else if gamepad_active {
+        InputMode::GamePad
+    } else if mouse_active || keyboard_active || mice_arrived || keyboards_arrived {
+        InputMode::KeyboardMouse
+    } else if effective.0 == InputMode::KeyboardMouse && disconnected_all_devices {
+        InputMode::Touch
+    } else if effective.0 == InputMode::GamePad && pads.is_empty() {
+        if all_disconnected {
+            InputMode::Touch
+        } else {
+            InputMode::KeyboardMouse
         }
-    }
+    } else {
+        return;
+    };
 
-    // Physical keyboard/mouse activity or connection wins, then a gameplay touch, then the last
-    // physical device leaving.
-    if mouse_active || keyboard_active || mice_arrived || keyboards_arrived {
-        target_mode = Some(semantic_input::InputMode::KeyboardMouse);
-    } else if gameplay_touch_started || disconnected_all_devices {
-        target_mode = Some(semantic_input::InputMode::Touch);
-    }
-
-    if let Some(mode) = target_mode {
-        detected.0 = mode;
-        if effective.0 != mode {
-            effective.0 = mode;
-            // Show or hide touch controls now, so the touch that switched to Touch reaches
-            // gameplay touch sampling later this frame.
-            if let (Some(menu), Some(presentation)) = (menu.as_deref(), presentation.as_mut()) {
-                client_shell::menu::screen_focus::sync_touch_controls(
-                    menu,
-                    Some(mode),
-                    presentation,
-                );
-            }
+    detected.0 = target_mode;
+    if effective.0 != target_mode {
+        effective.0 = target_mode;
+        if let (Some(menu), Some(presentation)) = (menu.as_deref(), presentation.as_mut()) {
+            client_shell::menu::screen_focus::sync_touch_controls(
+                menu,
+                Some(target_mode),
+                presentation,
+            );
         }
     }
 }
@@ -189,29 +255,20 @@ pub fn sync_connected_physical_devices(mut devices: ResMut<ConnectedPhysicalDevi
     }
 }
 
-/// Drains platform-queued mouse motion, clicks and scroll wheel events into Bevy input messages.
-///
-/// Runs before `InputSystems`, which rebuild `AccumulatedMouseMotion`, `ButtonInput<MouseButton>`
-/// and `AccumulatedMouseScroll` from those messages each frame.
-#[allow(clippy::too_many_arguments)]
+/// Bevy splits ordered events into typed messages before updating device state.
 pub fn drain_platform_mouse_events(
-    mut motion_messages: ResMut<Messages<MouseMotion>>,
-    mut button_messages: ResMut<Messages<MouseButtonInput>>,
-    mut window_messages: Option<ResMut<Messages<WindowEvent>>>,
-    mut wheel_messages: ResMut<Messages<MouseWheel>>,
-    mut cursor_messages: Option<ResMut<Messages<CursorMoved>>>,
-    mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
+    mut motion_messages: MessageWriter<MouseMotion>,
+    mut ordered: MessageWriter<WindowEvent>,
+    windows: Query<Entity, With<PrimaryWindow>>,
     mut button_modifiers: Option<ResMut<PlatformButtonModifiers>>,
 ) {
     if let Some(button_modifiers) = button_modifiers.as_mut() {
         button_modifiers.0.clear();
     }
-    let mut primary = windows.single_mut().ok();
-    let window = primary
-        .as_ref()
-        .map_or(Entity::PLACEHOLDER, |(entity, _)| *entity);
+    let primary = windows.single().ok();
+    let window = primary.unwrap_or(Entity::PLACEHOLDER);
 
-    // 1. Drain relative mouse motion:
+    // Relative motion has no corresponding cursor position.
     let (dx, dy) = ingress::take_platform_mouse_motion();
     if dx != 0.0 || dy != 0.0 {
         motion_messages.write(MouseMotion {
@@ -219,33 +276,14 @@ pub fn drain_platform_mouse_events(
         });
     }
 
-    // 2. Drain cursor positions, buttons and wheel steps in arrival order, into both the per-kind
-    // messages and the ordered window events that UI and gameplay actions read.
     for event in ingress::take_platform_mouse_events() {
         match event {
             ingress::PlatformMouseEvent::Cursor { x, y } => {
-                let Some((_, window_state)) = primary.as_mut() else {
-                    continue;
-                };
-                let position = Vec2::new(x, y) / window_state.scale_factor();
-                let delta = window_state
-                    .cursor_position()
-                    .map(|previous| position - previous);
-                // Bypassed so the window backend is not asked to warp the platform's own cursor.
-                window_state
-                    .bypass_change_detection()
-                    .set_cursor_position(Some(position));
-                let moved = CursorMoved {
+                let Some(window) = primary else { continue };
+                ordered.write(WindowEvent::CursorMoved(RawCursorMoved {
                     window,
-                    position,
-                    delta,
-                };
-                if let Some(cursor_events) = cursor_messages.as_mut() {
-                    cursor_events.write(moved.clone());
-                }
-                if let Some(window_events) = window_messages.as_mut() {
-                    window_events.write(WindowEvent::CursorMoved(moved));
-                }
+                    physical_position: Vec2::new(x, y).as_dvec2(),
+                }));
             }
             ingress::PlatformMouseEvent::Button(event) => {
                 let Some(button) = ingress::android_button_to_mouse_button(event.button_mask)
@@ -261,15 +299,12 @@ pub fn drain_platform_mouse_events(
                     },
                     window,
                 };
-                button_messages.write(input_event);
-                if let Some(window_events) = window_messages.as_mut() {
-                    window_events.write(WindowEvent::MouseButtonInput(input_event));
-                    if let Some(button_modifiers) = button_modifiers.as_mut() {
-                        button_modifiers.0.push((
-                            input_event,
-                            ingress::android_meta_modifiers(event.meta_state),
-                        ));
-                    }
+                ordered.write(WindowEvent::MouseButtonInput(input_event));
+                if let Some(button_modifiers) = button_modifiers.as_mut() {
+                    button_modifiers.0.push((
+                        input_event,
+                        ingress::android_meta_modifiers(event.meta_state),
+                    ));
                 }
             }
             ingress::PlatformMouseEvent::Wheel(event) => {
@@ -280,10 +315,7 @@ pub fn drain_platform_mouse_events(
                     window,
                     phase: bevy::input::touch::TouchPhase::Moved,
                 };
-                wheel_messages.write(wheel);
-                if let Some(window_events) = window_messages.as_mut() {
-                    window_events.write(WindowEvent::MouseWheel(wheel));
-                }
+                ordered.write(WindowEvent::MouseWheel(wheel));
             }
         }
     }
@@ -301,13 +333,14 @@ pub fn detect_physical_mouse_activity(
     mut window_events: MessageReader<WindowEvent>,
     mut motion: MessageReader<MouseMotion>,
     mut activity: ResMut<PlatformMouseActivity>,
+    mut mouse: Local<client_shell::input_activity::PhysicalMouse>,
 ) {
     let moved = motion
         .read()
         .fold(false, |moved, event| moved | (event.delta != Vec2::ZERO));
-    let window = window_events.read().fold(false, |active, event| {
-        active | client_shell::input_activity::physical_mouse_used(event)
-    });
+    let window = window_events
+        .read()
+        .fold(false, |active, event| active | mouse.used(event));
     activity.0 = moved || window;
 }
 

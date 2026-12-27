@@ -38,10 +38,11 @@ use bevy::{
 };
 use ui::{ChatEditor, UiPoint};
 
-use crate::ui_resources::{UiPresentationResource, UiRuntimeResource};
+use super::{MenuRuntime, settings_options::control_bindings::menu_cancel_mouse};
+use crate::ui_resources::{UiPresentationResource, UiRuntimeResource, update};
 use client_ui::ui_runtime::{presentation::UiPresentationRuntime, scene_stack::Scene};
+use launcher::menu::MenuField;
 use launcher::menu::view::MenuCaret;
-use {super::MenuRuntime, launcher::menu::MenuField};
 
 /// Vanilla's fixed desktop option hotkeys.
 pub const HOTKEY_OPTIONS: [(KeyCode, SettingId); 2] = [
@@ -76,6 +77,15 @@ pub struct GuiScaleDrag {
 }
 
 impl MenuRuntime {
+    /// Back has no destination on Home until a dialog or another flow takes input.
+    fn at_home_root(&self) -> bool {
+        self.screen() == launcher::menu::MenuScreen::Home
+            && self.nav.history.screens().len() == 1
+            && !self.is_connecting()
+            && !self.worlds.local_ui.progress_open()
+            && self.input_owner() == launcher::menu::flow::MenuInputOwner::Screen
+    }
+
     /// Focus `field` with its caret after the text, as a newly selected box.
     pub(super) fn focus_field(&mut self, field: MenuField) {
         if let MenuField::WorldOption(id) = field {
@@ -90,58 +100,6 @@ impl MenuRuntime {
 
     fn has_focused_field(&self) -> bool {
         self.text.field.is_some()
-    }
-
-    fn editor(&self, field: MenuField) -> &ChatEditor {
-        match field {
-            MenuField::FriendQuery => &self.text.friend_query,
-            MenuField::SettingsQuery => &self.text.settings_query,
-            MenuField::StorageQuery => &self.text.storage_query,
-            MenuField::RealmCode => &self.catalog.realm_membership.code,
-            MenuField::Name => &self.text.name,
-            MenuField::Address => &self.text.address,
-            MenuField::Port => &self.text.port,
-            MenuField::WorldName => &self.worlds.local_ui.name,
-            MenuField::WorldSeed => &self.worlds.local_ui.seed,
-            MenuField::WorldOption(id) => &self.worlds.local_ui.options[&id],
-            MenuField::SkinName => &self.text.skin_name,
-            MenuField::MacroCommand(slot) => &self.text.macro_commands[slot],
-            MenuField::ProxyHost => &self.text.proxy_host,
-            MenuField::ProxyPort => &self.text.proxy_port,
-            MenuField::ProxyUsername => &self.text.proxy_username,
-            MenuField::ProxyPassword => &self.text.proxy_password,
-        }
-    }
-
-    fn editor_mut(&mut self, field: MenuField) -> &mut ChatEditor {
-        match field {
-            MenuField::FriendQuery => &mut self.text.friend_query,
-            MenuField::SettingsQuery => &mut self.text.settings_query,
-            MenuField::StorageQuery => &mut self.text.storage_query,
-            MenuField::RealmCode => &mut self.catalog.realm_membership.code,
-            MenuField::Name => &mut self.text.name,
-            MenuField::Address => &mut self.text.address,
-            MenuField::Port => &mut self.text.port,
-            MenuField::WorldName => &mut self.worlds.local_ui.name,
-            MenuField::WorldSeed => &mut self.worlds.local_ui.seed,
-            MenuField::WorldOption(id) => self
-                .worlds
-                .local_ui
-                .options
-                .get_mut(&id)
-                .expect("numeric world option"),
-            MenuField::SkinName => &mut self.text.skin_name,
-            MenuField::MacroCommand(slot) => &mut self.text.macro_commands[slot],
-            MenuField::ProxyHost => &mut self.text.proxy_host,
-            MenuField::ProxyPort => &mut self.text.proxy_port,
-            MenuField::ProxyUsername => &mut self.text.proxy_username,
-            MenuField::ProxyPassword => &mut self.text.proxy_password,
-        }
-    }
-
-    /// `field`'s current text.
-    pub fn field_text(&self, field: MenuField) -> &str {
-        self.editor(field).as_str()
     }
 
     pub(super) fn caret(&self) -> MenuCaret {
@@ -199,7 +157,7 @@ impl MenuRuntime {
         self.edit_field(|editor| editor.place_cursor(byte));
     }
 
-    fn select_all_text(&mut self) {
+    pub(super) fn select_all_text(&mut self) {
         self.edit_field(|editor| {
             editor.move_home(false);
             editor.move_end(true);
@@ -476,10 +434,15 @@ pub fn drive_menu_input(
         crate::physical_input::release_cursor(&mut cursor);
         return;
     }
-    menu.nav.touch_editor_open = false;
-    crate::ui_resources::update(&mut presentation, |presentation| {
-        presentation.close_touch_editor()
-    });
+    if !menu.touch_editor_shown() {
+        menu.nav.touch_editor_open = false;
+        update(&mut presentation, |presentation| {
+            presentation.close_touch_editor()
+        });
+    } else if gui_scale_drag.editor_mode {
+        // A popup covers the draft: end its gesture and keep the edits beneath.
+        gui_scale_drag.cancel_pointer(&mut menu, &mut presentation);
+    }
     gui_scale_drag.editor_touch = None;
     gui_scale_drag.editor_mode = false;
     if !menu.is_visible()
@@ -541,12 +504,7 @@ pub fn drive_menu_input(
         return;
     }
 
-    if crate::menu::settings_options::control_bindings::menu_cancel_mouse(
-        Some(&*menu),
-        &mouse_buttons,
-    )
-    .is_some()
-    {
+    if menu_cancel_mouse(Some(&menu), &mouse_buttons).is_some() && !menu.at_home_root() {
         menu.go_back_from_input();
         gui_scale_drag.cancel_pointer(&mut menu, &mut presentation);
         modifiers.capture_pressed(&keys);
@@ -610,34 +568,43 @@ pub fn drive_menu_input(
         gui_scale_drag.menu_touch = touches.iter_just_pressed().next().map(|touch| touch.id());
     }
     let touch_owner = gui_scale_drag.menu_touch;
-    let server_list_owns_pointer = server_list::drive(
-        &mut presentation,
-        &mut menu,
-        pointer,
-        pointer_pressed,
-        pointer_just_pressed,
-        &touches,
-        touch_owner,
-        &mut gui_scale_drag.server_list_touch,
-    );
-    let preview_owns_pointer = if menu.nav.dialog.is_some()
-        || (menu.is_connecting() && menu.catalog.feeds.server_trust.is_some())
-    {
-        gui_scale_drag.preview_touch = None;
-        presentation.menu_player_preview_pointer(Some(menu.screen()), pointer, false, false);
-        false
-    } else {
-        preview::drive(
-            &mut presentation,
-            menu.screen(),
+    let server_list_owns_pointer = update(&mut presentation, |presentation| {
+        server_list::drive(
+            presentation,
+            &mut menu,
             pointer,
             pointer_pressed,
             pointer_just_pressed,
             &touches,
             touch_owner,
-            &mut gui_scale_drag.preview_touch,
+            &mut gui_scale_drag.server_list_touch,
         )
-    };
+    });
+    let mut preview_owns_pointer = false;
+    update(&mut presentation, |presentation| {
+        let before = presentation.menu_player_preview_input();
+        // A new mouse press on a Home button takes over from a finger rotating the character.
+        let home_click = pointer_just_pressed && menu.nav.hovered.is_some() && menu.at_home_root();
+        if menu.nav.dialog.is_some()
+            || (menu.is_connecting() && menu.catalog.feeds.server_trust.is_some())
+            || home_click
+        {
+            gui_scale_drag.preview_touch = None;
+            presentation.menu_player_preview_pointer(Some(menu.screen()), pointer, false, false);
+        } else {
+            preview_owns_pointer = preview::drive(
+                presentation,
+                menu.screen(),
+                pointer,
+                pointer_pressed,
+                pointer_just_pressed,
+                &touches,
+                touch_owner,
+                &mut gui_scale_drag.preview_touch,
+            );
+        }
+        before != presentation.menu_player_preview_input()
+    });
     if preview_owns_pointer {
         menu.nav.hovered = None;
     }
@@ -674,7 +641,8 @@ pub fn drive_menu_input(
     // A scrollbar press or drag scrolls instead of pressing what lies beneath.
     let on_scrollbar = server_list_owns_pointer
         || preview_owns_pointer
-        || presentation.drag_menu_scroll(pointer, pointer_pressed)
+        || (presentation.menu_scroll_dragging()
+            && presentation.drag_menu_scroll(pointer, pointer_pressed))
         || (pointer_just_pressed
             && pointer.is_some_and(|point| presentation.press_menu_scrollbar(point)));
     if on_scrollbar {
@@ -914,6 +882,13 @@ pub fn drive_menu_input(
             }
             KeyCode::BracketRight if !input.repeat && !menu.has_focused_field() => {
                 menu.step_play_tab(1)
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter
+                if menu.text.field == Some(MenuField::TouchLayoutCode) =>
+            {
+                menu.activate(launcher::menu::MenuAction::TouchLayout(
+                    launcher::menu::settings_options::touch_layout::TouchLayoutAction::PreviewCode,
+                ));
             }
             KeyCode::Enter | KeyCode::NumpadEnter
                 if menu.text.field == Some(MenuField::SkinName) =>

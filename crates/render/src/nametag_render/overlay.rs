@@ -23,11 +23,6 @@ pub(crate) struct NametagOverlay;
 #[derive(Resource)]
 pub(super) struct Installed;
 
-/// Graded and pack views keep labels outside every world colour effect.
-pub(crate) fn enabled(enhanced: bool, pack: bool) -> bool {
-    (render_model::enhanced_rendering_enabled() && enhanced) || (pack)
-}
-
 /// Installs the label overlay before the HUD, after world post-processing and hands.
 pub(super) fn install_graph(world: &mut World) {
     if world.contains_resource::<Installed>() {
@@ -47,12 +42,18 @@ pub(super) fn install_graph(world: &mut World) {
                 .after(crate::mod_render::ModPassLabel)
                 .after(crate::mod_render::composition::ModCompositionLabel)
                 .before(crate::ui_render::UiOverlayLabel)
-                .before(crate::ui_render::overlay::UiOverlayPostLabel)
                 .before(bevy::core_pipeline::upscaling::upscaling),
             );
         })
         .is_ok()
     {
+        world.resource_mut::<PipelineCache>().set_shader(
+            COMPOSITE.id(),
+            crate::shader_safety::from_wgsl(
+                include_str!("../ui_composite.wgsl"),
+                "nametag-composite.wgsl",
+            ),
+        );
         world.insert_resource(Installed);
     }
 }
@@ -68,7 +69,7 @@ pub(super) struct Overlay {
     view: TextureView,
     samples: u32,
     depth_source: TextureViewId,
-    composite: wgpu::RenderPipeline,
+    pub(super) composite: CachedRenderPipelineId,
     bindings: Mutex<Vec<(TextureViewId, wgpu::BindGroup)>>,
     format: TextureFormat,
 }
@@ -78,41 +79,104 @@ type OverlayView = (
     &'static ViewTarget,
     &'static ViewDepthStencilTexture,
     &'static Msaa,
-    Has<render_scene::EnhancedRendering>,
     Has<render_scene::shaderpack::ShaderPackRendering>,
     Option<&'static Overlay>,
 );
 
-/// Releases the layer of views that left Enhanced rendering and shader packs. Runs every frame,
-/// apart from label preparation, so a layer is released while no label is drawn.
+/// Releases the layer of views that left shader packs. Runs every frame, apart from label
+/// preparation, so a layer is released while no label is drawn.
 pub(super) fn release_disabled(
     mut commands: Commands,
     views: Query<
+        Entity,
         (
-            Entity,
-            Has<render_scene::EnhancedRendering>,
-            Has<render_scene::shaderpack::ShaderPackRendering>,
+            With<Overlay>,
+            Without<render_scene::shaderpack::ShaderPackRendering>,
         ),
-        With<Overlay>,
     >,
 ) {
-    for (entity, enhanced, pack) in &views {
-        if !enabled(enhanced, pack) {
-            commands.entity(entity).remove::<Overlay>();
-        }
+    for entity in &views {
+        commands.entity(entity).remove::<Overlay>();
     }
 }
 
-/// Prepares each opted-in view before its first label, retaining unchanged GPU resources.
+const COMPOSITE: Handle<Shader> = uuid_handle!("995c8221-7847-45b5-83af-4084e53eddf7");
+
+impl NametagPipeline {
+    /// Warmup and overlay preparation share one pipeline per target format and sample type.
+    pub(super) fn composite(
+        &mut self,
+        cache: &PipelineCache,
+        format: TextureFormat,
+        msaa: Msaa,
+    ) -> CachedRenderPipelineId {
+        let multi = msaa.samples() > 1;
+        *self
+            .composites
+            .entry((format, multi))
+            .or_insert_with(|| queue_composite(cache, format, multi))
+    }
+}
+
+/// The encoded layer has one binding per sample type and shares a scene input.
+fn queue_composite(
+    cache: &PipelineCache,
+    format: TextureFormat,
+    multi: bool,
+) -> CachedRenderPipelineId {
+    let texture = |binding, multisampled| BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Texture {
+            sample_type: TextureSampleType::Float { filterable: false },
+            view_dimension: TextureViewDimension::D2,
+            multisampled,
+        },
+        count: None,
+    };
+    let entry = if multi {
+        "nametag_multisample_composite_fragment"
+    } else {
+        "nametag_composite_fragment"
+    };
+    cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("nametag encoded composite".into()),
+        layout: vec![BindGroupLayoutDescriptor::new(
+            "nametag composite inputs",
+            &[texture(if multi { 2 } else { 0 }, multi), texture(1, false)],
+        )],
+        vertex: VertexState {
+            shader: COMPOSITE,
+            entry_point: Some("composite_vertex".into()),
+            ..default()
+        },
+        fragment: Some(FragmentState {
+            shader: COMPOSITE,
+            entry_point: Some(entry.into()),
+            targets: vec![Some(ColorTargetState {
+                format,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+            ..default()
+        }),
+        ..default()
+    })
+}
+
+/// Prepares each shader-pack view before its first label, retaining unchanged GPU resources. Pack
+/// views keep labels outside every world colour effect.
 pub(super) fn prepare(
     mut commands: Commands,
     device: Res<RenderDevice>,
     views: Query<OverlayView>,
+    cache: Res<PipelineCache>,
+    mut pipeline: ResMut<NametagPipeline>,
     mut failed: Local<crate::gpu_allocation::FailedRequests<(Extent3d, TextureFormat, u32)>>,
 ) {
     failed.retain(|view| views.contains(view));
-    for (entity, target, depth, msaa, enhanced, pack, overlay) in &views {
-        if !enabled(enhanced, pack) {
+    for (entity, target, depth, msaa, pack, overlay) in &views {
+        if !pack {
             continue;
         }
         if overlay.is_some_and(|overlay| {
@@ -131,6 +195,7 @@ pub(super) fn prepare(
             dimension: TextureDimension::D2,
             format: render_scene::SCENE_COLOR_FORMAT.remove_srgb_suffix(),
             usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         };
         let size = target.main_texture().size();
@@ -148,44 +213,7 @@ pub(super) fn prepare(
             continue;
         };
         let view = layer.create_view(&default());
-        let shader = device
-            .wgpu_device()
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("nametag encoded composite"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../ui_composite.wgsl").into()),
-            });
-        let composite =
-            device
-                .wgpu_device()
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("nametag encoded composite"),
-                    layout: None,
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("composite_vertex"),
-                        compilation_options: default(),
-                        buffers: &[],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some(if msaa.samples() > 1 {
-                            "nametag_multisample_composite_fragment"
-                        } else {
-                            "nametag_composite_fragment"
-                        }),
-                        compilation_options: default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: target.main_texture_format(),
-                            blend: None,
-                            write_mask: ColorWrites::ALL,
-                        })],
-                    }),
-                    primitive: default(),
-                    depth_stencil: None,
-                    multisample: default(),
-                    multiview_mask: None,
-                    cache: None,
-                });
+        let composite = pipeline.composite(&cache, target.main_texture_format(), *msaa);
         commands.entity(entity).insert(Overlay {
             layer,
             view,
@@ -205,7 +233,6 @@ type OverlayQuery = (
     &'static ViewTarget,
     &'static Overlay,
     &'static ViewDepthStencilTexture,
-    Has<render_scene::EnhancedRendering>,
     Has<render_scene::shaderpack::ShaderPackRendering>,
 );
 
@@ -216,10 +243,16 @@ fn draw(
     mut context: RenderContext,
 ) -> Result {
     let entity = query.entity();
-    let (camera, resolution, view, target, overlay, depth, enhanced, pack) = query.into_inner();
-    if !enabled(enhanced, pack) {
+    let (camera, resolution, view, target, overlay, depth, pack) = query.into_inner();
+    if !pack {
         return Ok(());
     }
+    let Some(composite) = world
+        .resource::<PipelineCache>()
+        .get_render_pipeline(overlay.composite)
+    else {
+        return Ok(());
+    };
     let Some(draw) = super::draw_function(world) else {
         return Ok(());
     };
@@ -284,7 +317,7 @@ fn draw(
     if !bindings.iter().any(|(id, _)| *id == post.source.id()) {
         let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("nametag composite inputs"),
-            layout: &overlay.composite.get_bind_group_layout(0),
+            layout: &composite.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: if overlay.samples > 1 { 2 } else { 0 },
@@ -312,7 +345,7 @@ fn draw(
         depth_slice: None,
         resolve_target: None,
         ops: Operations {
-            load: LoadOp::Load,
+            load: composite_load(crate::strict_webgpu::enabled()),
             store: StoreOp::Store,
         },
     })];
@@ -329,8 +362,24 @@ fn draw(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-    pass.set_pipeline(&overlay.composite);
+    pass.set_pipeline(composite);
     pass.set_bind_group(0, binding, &[]);
     pass.draw(0..3, 0..1);
     Ok(())
+}
+
+/// The composite has no viewport or scissor, even for a cropped label overlay.
+fn composite_load(strict: bool) -> LoadOp<wgpu::Color> {
+    if strict {
+        LoadOp::Load
+    } else {
+        // SAFETY: both variants write every channel of the full target without blending.
+        LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+    }
+}
+
+#[test]
+fn full_label_composites_skip_loads_only_on_native_passes() {
+    assert!(matches!(composite_load(true), LoadOp::Load));
+    assert!(matches!(composite_load(false), LoadOp::DontCare(_)));
 }

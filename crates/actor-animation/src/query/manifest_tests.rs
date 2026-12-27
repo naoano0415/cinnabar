@@ -18,6 +18,7 @@ fn every_admitted_query_has_a_dispatch_or_an_explicit_idle_disposition() {
         life_tick: 0,
         finished: (false, false),
         state_time: 0.0,
+        rest_pivots: None,
         bones: &[],
         bone_names: &[],
     };
@@ -91,9 +92,18 @@ fn check_typed_item_use_queries(attachable: bool) {
         life_tick: 0,
         finished: (false, false),
         state_time: 0.0,
+        rest_pivots: None,
         bones: &[],
         bone_names: &[],
     };
+    let MolangValue::String(identifier) = query(&inputs, Q::OwnerIdentifier, &[]) else {
+        panic!("expected a string")
+    };
+    if attachable {
+        assert!(Arc::ptr_eq(&identifier, owner_identifier(&actor)));
+    } else {
+        assert!(identifier.is_empty());
+    }
     assert_eq!(
         query(&inputs, Q::MainHandItemUseDuration, &[]).number(),
         20.0
@@ -102,6 +112,8 @@ fn check_typed_item_use_queries(attachable: bool) {
         query(&inputs, Q::MainHandItemMaxDuration, &[]).number(),
         25.0
     );
+    assert_eq!(query(&inputs, Q::ItemInUseDuration, &[]).number(), 100.0);
+    assert_eq!(query(&inputs, Q::ItemMaxUseDuration, &[]).number(), 500.0);
     let slot = MolangValue::String("main_hand".into());
     let range = MolangValue::Number(2.0);
     for arguments in [vec![range.clone()], vec![slot.clone(), range]] {

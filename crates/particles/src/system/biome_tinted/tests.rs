@@ -42,9 +42,9 @@ fn cached_foliage_keeps_one_emitter_and_independent_particle_origins() {
     assert_eq!(system.emitter_count(), 1);
     assert_eq!(system.live_particles(), count);
     let emitter = &system.emitters[0];
-    assert_eq!(emitter.world_position(0), [0.5; 3]);
-    assert_eq!(emitter.world_position(1), [1.5, 0.5, 0.5]);
-    assert_eq!(emitter.world_position(32), [0.5, 0.5, 1.5]);
+    assert_eq!(emitter.world_position(0).0, [0.5; 3]);
+    assert_eq!(emitter.world_position(1).0, [1.5, 0.5, 0.5]);
+    assert_eq!(emitter.world_position(32).0, [0.5, 0.5, 1.5]);
 }
 
 #[test]
@@ -216,4 +216,23 @@ fn cached_manual_emission_updates_effect_counts_before_the_next_tick() {
     assert_eq!(system.bookkeeping.effect(TEST_EFFECT).particles, 1);
     system.clear();
     assert_eq!(system.bookkeeping.effect(TEST_EFFECT), Default::default());
+}
+
+#[test]
+fn stopped_tinted_emitters_cannot_unbind_their_replacements() {
+    let mut system = system(10, false);
+    let spawn = |system: &mut ParticleSystem| {
+        system
+            .spawn_biome_tinted(TEST_EFFECT, [0; 3], [1.0; 4])
+            .unwrap()
+    };
+    let first = spawn(&mut system);
+    system.stop(first);
+    let second = spawn(&mut system);
+    assert_ne!(first, second);
+    let old = system.emitters.pop_front().unwrap();
+    system.bookkeeping.remove(&old, &mut system.atlas);
+    assert_eq!(spawn(&mut system), second);
+    system.clear();
+    assert_ne!(spawn(&mut system), second);
 }

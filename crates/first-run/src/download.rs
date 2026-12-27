@@ -1,10 +1,10 @@
 //! Resumable download of the pinned sample-pack archive with byte progress, and its bounded
-//! unpack into the workspace cache.
+//! unpack into the workspace cache. The foreground compiler fetches the optional Java font.
 
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -23,8 +23,9 @@ use super::runner::Cancelled;
 mod cache_tests;
 
 const REPORT_INTERVAL: Duration = Duration::from_millis(100);
-/// Binds an extracted cache to the verified archive, independently of the client build.
-const PACK_STAMP: &str = "archive-sha256";
+/// Binds an extracted pack, or images kept from it, to the verified archive, independently of the
+/// client build.
+pub(super) const PACK_STAMP: &str = "archive-sha256";
 
 /// The kit's pinned pack, unpacked below `workspace`.
 fn pack_paths(kit: &Path, workspace: &Path) -> Result<(VanillaSource, PackPaths)> {
@@ -34,12 +35,24 @@ fn pack_paths(kit: &Path, workspace: &Path) -> Result<(VanillaSource, PackPaths)
     Ok((source, paths))
 }
 
+/// The kit's unpacked resource-pack path and archive stamp.
+pub(super) fn pinned_pack(kit: &Path, workspace: &Path) -> Result<(PathBuf, String)> {
+    let (source, _) = pack_paths(kit, workspace)?;
+    Ok((
+        workspace.join(source.resource_pack_dir()),
+        source.sha256.to_ascii_lowercase(),
+    ))
+}
+
+/// Whether `directory` was stamped from the archive `stamp` names.
+pub(super) fn is_stamped(directory: &Path, stamp: &str) -> bool {
+    fs::read_to_string(directory.join(PACK_STAMP)).is_ok_and(|held| held == stamp)
+}
+
 /// Whether the current resource version has already been extracted from its verified archive.
 pub(super) fn pack_cached(kit: &Path, workspace: &Path) -> Result<bool> {
     let (source, paths) = pack_paths(kit, workspace)?;
-    Ok(paths.is_unpacked()
-        && fs::read_to_string(paths.cache.join(PACK_STAMP))
-            .is_ok_and(|stamp| stamp == source.sha256.to_ascii_lowercase()))
+    Ok(paths.is_unpacked() && is_stamped(&paths.cache, &source.sha256.to_ascii_lowercase()))
 }
 
 /// Leaves the verified archive where [`unpack`] reads it; `progress` receives (bytes received,
@@ -137,8 +150,8 @@ async fn download_to(
 ) -> Result<()> {
     let client = launcher_host::proxy::apply_to_reqwest(
         reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .read_timeout(Duration::from_secs(60)),
+            .connect_timeout(vanilla_pack::CONNECT_TIMEOUT)
+            .read_timeout(vanilla_pack::READ_TIMEOUT),
     )
     .build()?;
     let resume_from = fs::metadata(partial).map_or(0, |meta| meta.len());

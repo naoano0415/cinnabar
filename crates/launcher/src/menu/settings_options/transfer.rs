@@ -81,6 +81,7 @@ impl SettingsOptions {
             server_list: _,
             touch_layout: _,
             touch_profiles: _,
+            proxy: _,
             detected_hardware,
         } = current;
         self.retain_favorites_from(current);
@@ -97,6 +98,7 @@ impl SettingsOptions {
     /// Restores local choices, including untouched defaults, before checking the final size.
     pub fn prepare_import(&mut self, current: &Self) -> Result<(), TransferError> {
         self.adopt_runtime_state(current);
+        self.proxy.clone_from(&current.proxy);
         self.server_list
             .pinned_catalog
             .clone_from(&current.server_list.pinned_catalog);

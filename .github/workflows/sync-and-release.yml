@@ -1,0 +1,227 @@
+name: Sync Upstream & Release Windows (SOCKS5)
+
+on:
+  schedule:
+    # Check upstream cinnabar-mc/cinnabar every 6 hours.
+    - cron: "0 */6 * * *"
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: Build and publish a Windows release even if upstream has no new commits
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: sync-and-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync-upstream:
+    name: Sync upstream cinnabar-mc/cinnabar
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      should_build: ${{ steps.sync.outputs.should_build }}
+      ref: ${{ steps.sync.outputs.ref }}
+    steps:
+      - name: Direct push on main
+        id: direct
+        if: github.event_name == 'push'
+        run: |
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+          echo "ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+        if: github.event_name != 'push'
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fetch and merge upstream main
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_RELEASE: ${{ inputs.force_release }}
+        run: |
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git remote add upstream https://github.com/cinnabar-mc/cinnabar.git
+          git fetch upstream main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream cinnabar-mc/cinnabar."
+            if [[ "$FORCE_RELEASE" == "true" ]]; then
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+              echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git merge upstream/main --no-edit -m "Merge upstream cinnabar-mc/cinnabar main"; then
+            git push origin main
+            new_sha="$(git rev-parse HEAD)"
+            echo "Merged upstream changes cleanly: $new_sha"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "ref=$new_sha" >> "$GITHUB_OUTPUT"
+          else
+            git merge --abort || true
+            upstream_sha="$(git rev-parse --short upstream/main)"
+            title="Upstream sync conflict with cinnabar-mc/cinnabar ($upstream_sha)"
+            existing="$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number // empty')"
+            if [[ -z "$existing" ]]; then
+              gh issue create --title "$title" --body "Automatic merge of \`cinnabar-mc/cinnabar@main\` (\`$upstream_sha\`) encountered merge conflicts. Please resolve conflicts manually on \`main\` and push to trigger a new release."
+            fi
+            echo "::error::Merge conflict with upstream cinnabar-mc/cinnabar ($upstream_sha)"
+            exit 1
+          fi
+
+  build-and-release-windows:
+    name: Build & Release Windows x64 (SOCKS5)
+    needs: sync-upstream
+    if: needs.sync-upstream.outputs.should_build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    env:
+      UPDATE_TRUSTED_KEYS: ${{ vars.UPDATE_TRUSTED_KEYS }}
+      CINNABAR_RELEASE_CHANNEL: beta
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_BUILD_DIR: "{workspace-root}/target"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.sync-upstream.outputs.ref }}
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-win-socks5
+          cache-on-failure: true
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "stable"
+          cache: true
+          cache-dependency-path: core/go.sum
+
+      - name: Run Go vet and SOCKS5 / catalog unit tests
+        run: |
+          go -C core vet ./...
+          go -C core test -v ./internal/socks5/...
+          go -C core test ./catalog -run TestPing
+
+      - name: Install WiX v5 and ImageMagick
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add -g WixToolset.BootstrapperApplications.wixext/5.0.2
+          choco install imagemagick --no-progress -y
+          $magick = Get-ChildItem "$env:ProgramFiles\ImageMagick*" -Directory | Select-Object -First 1
+          if (-not $magick) { throw "ImageMagick install directory not found" }
+          Add-Content $env:GITHUB_PATH $magick.FullName
+          Add-Content $env:GITHUB_PATH "$env:USERPROFILE\.dotnet\tools"
+
+      - name: Build Windows release binaries
+        run: |
+          CINNABAR_BUILD_COMMIT="$(git rev-parse HEAD)" cargo build --release --no-default-features \
+            -p cinnabar --bin cinnabar \
+            -p update-installer --bin cinnabar-updater \
+            -p cinnabar-cxb --bin cinnabar-cxb \
+            -p shaderpack-worker --bin shaderpack-worker \
+            -p asset-compiler --bin assetc
+          go -C core build -trimpath -ldflags "-s -w" -o "../target/release/bedrock-core.exe" ./cmd/bedrock-core
+
+      - name: Build Windows installers, MSI packages, and portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = (Get-Location).Path
+          $dist = Join-Path $env:RUNNER_TEMP "release-dist"
+          Remove-Item -LiteralPath $dist -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          & (Join-Path $root "packaging/windows/build-installer.ps1") -Out ".local/dist/windows-release" -Root $root
+
+          $manifest = Get-Content -LiteralPath (Join-Path $root "Cargo.toml") -Raw
+          $workspace = [regex]::Match($manifest, '(?ms)^\[workspace\.package\]\s*\r?\n(.*?)(?=^\[|\z)')
+          $version = [regex]::Match($workspace.Groups[1].Value, '(?m)^\s*version\s*=\s*"([^"]+)"').Groups[1].Value
+
+          Copy-Item ".local/dist/windows-release/Cinnabar-$version-x64-setup.exe" (Join-Path $dist "Cinnabar-x64-setup.exe")
+          Copy-Item ".local/dist/windows-release/Cinnabar-$version-x64.msi" (Join-Path $dist "Cinnabar-x64.msi")
+          Copy-Item ".local/dist/windows-release/Cinnabar-$version-x64-machine.msi" (Join-Path $dist "Cinnabar-x64-machine.msi")
+          Compress-Archive -Path ".local/dist/windows-release/payload\*" -DestinationPath (Join-Path $dist "Cinnabar-x64-portable.zip") -Force
+
+          Add-Content $env:GITHUB_ENV "RELEASE_VERSION=$version"
+          Add-Content $env:GITHUB_ENV "RELEASE_TAG=v$version-build.$env:GITHUB_RUN_NUMBER"
+          Add-Content $env:GITHUB_ENV "RELEASE_DIST=$dist"
+
+      - name: Sign update manifest (update-beta.json) and checksums
+        env:
+          CINNABAR_UPDATE_SIGNING_KEY: ${{ secrets.CINNABAR_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          dist="$(cygpath -u "$RELEASE_DIST")"
+          if [[ -n "$CINNABAR_UPDATE_SIGNING_KEY" ]]; then
+            base="${{ github.server_url }}/${{ github.repository }}/releases/download/$RELEASE_TAG"
+            user_sha="$(sha256sum "$dist/Cinnabar-x64.msi" | awk '{print substr($1,1,16)}')"
+            mach_sha="$(sha256sum "$dist/Cinnabar-x64-machine.msi" | awk '{print substr($1,1,16)}')"
+            user_payload="update-payload-${user_sha}-Cinnabar-x64.msi"
+            mach_payload="update-payload-${mach_sha}-Cinnabar-x64-machine.msi"
+            cp "$dist/Cinnabar-x64.msi" "$dist/$user_payload"
+            cp "$dist/Cinnabar-x64-machine.msi" "$dist/$mach_payload"
+
+            cargo run --quiet -p release-manifest -- sign \
+              -version "$RELEASE_VERSION" \
+              -channel beta \
+              -build-number "$GITHUB_RUN_NUMBER" \
+              -notes-url "${{ github.server_url }}/${{ github.repository }}/releases/tag/$RELEASE_TAG" \
+              -artifact "windows-user-x86_64=$base/$user_payload=$dist/$user_payload" \
+              -artifact "windows-x86_64=$base/$mach_payload=$dist/$mach_payload" \
+              > "$dist/update-beta.json"
+          else
+            echo "::warning::CINNABAR_UPDATE_SIGNING_KEY is unset; skipping signed update-beta.json"
+          fi
+
+          (cd "$dist" && sha256sum Cinnabar-x64-setup.exe Cinnabar-x64.msi Cinnabar-x64-machine.msi Cinnabar-x64-portable.zip > SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dist="$(cygpath -u "$RELEASE_DIST")"
+          notes="Cinnabar v${RELEASE_VERSION} (build ${GITHUB_RUN_NUMBER}) — SOCKS5 TCP/UDP proxy + ownership gate skipped.\n\n- **Installer (auto-updating)**: \`Cinnabar-x64-setup.exe\`\n- **Portable ZIP**: \`Cinnabar-x64-portable.zip\`\n- **Auto-update channel**: \`beta\` (signed \`update-beta.json\`)"
+          gh release create "$RELEASE_TAG" "$dist"/* \
+            --latest \
+            --target "${{ needs.sync-upstream.outputs.ref }}" \
+            --title "Cinnabar SOCKS5 v${RELEASE_VERSION} (build ${GITHUB_RUN_NUMBER})" \
+            --notes "$(printf '%b' "$notes")"
